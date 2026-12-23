@@ -1,21 +1,29 @@
+import std::bytes
 import std::cli
 import std::fs
 import std::json
+import std::list
 import std::process
+import std::sql
 import std::text
 
 fn version() -> String
-  "graft 0.1.0"
+  "graft 0.2.0"
 
 fn print_usage() -> Unit
   print("graft - Git overlay filesystem in Instar")
   print("")
+  print("A checkout is a mounted git worktree on its own branch, graft/<name>.")
+  print("Work in it with plain git, then land it on the main checkout.")
+  print("")
   print("Usage:")
-  print("  graft co <name> [--repo <dir>] [--mount <dir>]")
-  print("  graft status <name> [--repo <dir>]")
+  print("  graft co <name> [--repo <dir>] [--mount <dir>]   make or remount a checkout, print its path")
+  print("  graft status <name> [--repo <dir>]               commits ahead/behind and uncommitted changes")
   print("  graft ls [--repo <dir>]")
-  print("  graft commit <name> -m <message> [--repo <dir>]")
-  print("  graft unmount <name> [--repo <dir>] [--drop]")
+  print("  graft commit <name> -m <message> [--repo <dir>]  git add -A, git commit, then land")
+  print("  graft land <name> [--repo <dir>]                 land the commits already made in the checkout")
+  print("  graft sync <name> [--repo <dir>]                 move a clean checkout up to the main branch")
+  print("  graft unmount <name> [--repo <dir>] [--drop [--force]]")
   print("  graft daemon [--repo <dir>]")
   print("  graft stop [--repo <dir>]")
   print("  graft version")
@@ -47,21 +55,50 @@ fn wait_daemon_ready(repo_root: String, attempts: Int) -> Bool
   sleep(50ms)
   wait_daemon_ready(repo_root, attempts - 1)
 
+// The daemon holds daemon.lock for as long as it lives, including while it
+// unmounts checkouts on the way out, so a free lock means it is really gone.
+fn daemon_gone(repo_root: String) -> Bool
+  match fs::open_rw(graft_run_dir(repo_root) + "/daemon.lock", true, false, 0o600)
+    Err(_) => true
+    Ok(f) =>
+      let free = match fs::flock(f, true, true)
+        Ok(got) => got
+        Err(_) => true
+      let _ = fs::close(f)
+      free
+
+fn wait_daemon_gone(repo_root: String, attempts: Int) -> Bool
+  if daemon_gone(repo_root) { return true }
+  if attempts <= 0 { return false }
+  sleep(100ms)
+  wait_daemon_gone(repo_root, attempts - 1)
+
+fn launch_daemon(exe: String, repo_root: String, log_path: String) -> Result<Unit, String>
+  // The daemon runs git for every checkout of the repository, so it must not
+  // inherit git variables from whoever happened to start it (a hook, say).
+  let sh_cmd = "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; nohup \"$1\" daemon --repo \"$2\" >>\"$3\" 2>&1 </dev/null &"
+  let r = process::run("/bin/sh", ["-c", sh_cmd, "graft-launch", exe, repo_root, log_path], "/")?
+  if r.code != 0
+    return Err("failed to launch graft daemon: " + text::trim(r.stderr))
+  Ok(())
+
 fn ensure_daemon(exe: String, repo_root: String) -> Result<Unit, String>
   if daemon_is_alive(repo_root) { return Ok(()) }
   let run_dir = graft_run_dir(repo_root)
   ensure_dir_0700(run_dir)?
   let log_path = run_dir + "/daemon.log"
-  let sh_cmd = "nohup \"$1\" daemon --repo \"$2\" >\"$3\" 2>&1 </dev/null &"
-  let r = process::run("/bin/sh", ["-c", sh_cmd, "graft-launch", exe, repo_root, log_path], "/")?
-  if r.code != 0
-    return Err("failed to launch graft daemon: " + text::trim(r.stderr))
-  if not wait_daemon_ready(repo_root, 100)
-    let log_txt = match fs::read_file(log_path)
-      Ok(s) => text::trim(s)
-      Err(_) => ""
-    return Err("graft daemon did not become ready: " + log_txt)
-  Ok(())
+  // A daemon that was just told to stop may still be unmounting; wait for it
+  // to leave before starting its replacement.
+  let _ = wait_daemon_gone(repo_root, 150)
+  launch_daemon(exe, repo_root, log_path)?
+  if wait_daemon_ready(repo_root, 200)
+    return Ok(())
+  let log_txt = match fs::read_file(log_path)
+    Ok(s) => match list::last(text::lines(text::trim(s)))
+      Some(l) => l
+      None => ""
+    Err(_) => ""
+  Err("graft daemon did not become ready: " + log_txt)
 
 fn cmd_co(exe: String, argv: List<String>) -> Result<Unit, String>
   let name = match argv.get(2)
@@ -90,7 +127,8 @@ fn cmd_co(exe: String, argv: List<String>) -> Result<Unit, String>
     Some(s) => s
     None => mount_arg
   let nfs_sock = graft_nfs_sock(repo.root)
-  mount_checkout_nfs(nfs_sock, name, mount_dir)?
+  if mount_checkout_nfs(nfs_sock, name, mount_dir)?
+    warm_mount_in_background(mount_dir)
   print(mount_dir)
   Ok(())
 
@@ -127,6 +165,25 @@ fn cmd_ls(exe: String, argv: List<String>) -> Result<Unit, String>
       print("{r.name}\t{r.base_oid}\t{r.mount_dir}")
     Ok(())
 
+fn resp_text(resp: Json, key: String) -> String
+  match json::string(resp, key)
+    Some(s) => s
+    None => ""
+
+fn ctl_checked(repo_root: String, req: Json, timeout_ms: Int, what: String) -> Result<Json, String>
+  let resp = ctl_request(repo_root, req, timeout_ms)?
+  if json::bool(resp, "ok") != Some(true)
+    let em = resp_text(resp, "error")
+    return Err(if em == "" { what + " failed" } else { em })
+  Ok(resp)
+
+fn short_oid(oid: String) -> String
+  match bytes::take(bytes(oid), 10)
+    Some(b) => match utf8(b)
+      Some(s) => s
+      None => oid
+    None => oid
+
 fn cmd_status(exe: String, argv: List<String>) -> Result<Unit, String>
   let name = match argv.get(2)
     Some(s) => s
@@ -140,94 +197,58 @@ fn cmd_status(exe: String, argv: List<String>) -> Result<Unit, String>
     "cmd": Text("status"),
     "name": Text(name),
   })
-  let resp = ctl_request(repo.root, req, 15000)?
-  if json::bool(resp, "ok") != Some(true)
-    let em = match json::string(resp, "error")
-      Some(s) => s
-      None => "status failed"
-    return Err(em)
-  let base_oid = match json::string(resp, "base_oid")
-    Some(s) => s
-    None => ""
-  print("checkout: {name} (base {base_oid})")
-  match json_array_field(resp, "added")
-    Some(xs) => xs.each |x|
-      match x
-        Text(p) => print("A {p}")
-        _ => ()
-    None => ()
-  match json_array_field(resp, "modified")
-    Some(xs) => xs.each |x|
-      match x
-        Text(p) => print("M {p}")
-        _ => ()
-    None => ()
-  match json_array_field(resp, "deleted")
-    Some(xs) => xs.each |x|
-      match x
-        Text(p) => print("D {p}")
-        _ => ()
-    None => ()
+  let resp = ctl_checked(repo.root, req, 60000, "status")?
+  let mounted = json::bool(resp, "mounted") == Some(true)
+  let where_txt = if mounted { resp_text(resp, "mount") } else { "not mounted" }
+  print("checkout: {name} on graft/{name} ({where_txt})")
+  let base_short = short_oid(resp_text(resp, "base_oid"))
+  let ahead = resp_text(resp, "ahead")
+  let behind = resp_text(resp, "behind")
+  print("base {base_short}, {ahead} to land, {behind} behind the main checkout")
+  let changes = resp_text(resp, "changes")
+  if changes != ""
+    print(changes)
   Ok(())
 
-fn cmd_commit(exe: String, argv: List<String>) -> Result<Unit, String>
+// commit, land and sync share one reply shape.
+fn cmd_land(exe: String, argv: List<String>, cmd: String) -> Result<Unit, String>
   let name = match argv.get(2)
     Some(s) => s
-    None => return Err("usage: graft commit <name> -m <message> [--repo <dir>]")
-  let msg = match find_flag(argv, "-m")
-    Some(s) => s
-    None => return Err("commit requires -m <message>")
+    None => return Err("usage: graft {cmd} <name> [--repo <dir>]")
   let repo_arg = match find_flag(argv, "--repo")
     Some(d) => d
     None => os::cwd()
   let repo = git_discover_repo(repo_arg)?
   ensure_daemon(exe, repo.root)?
-  let req = Object({
-    "cmd": Text("commit"),
-    "name": Text(name),
-    "message": Text(msg),
-  })
-  let resp = ctl_request(repo.root, req, 60000)?
-  if json::bool(resp, "ok") != Some(true)
-    let em = match json::string(resp, "error")
-      Some(s) => s
-      None => "commit failed"
-    return Err(em)
-  let st = match json::string(resp, "status")
-    Some(s) => s
-    None => "unknown"
-  match st
+  let req = if cmd == "commit"
+    match find_flag(argv, "-m")
+      Some(m) => Object({ "cmd": Text(cmd), "name": Text(name), "message": Text(m) })
+      None => return Err("commit requires -m <message>")
+  else
+    Object({ "cmd": Text(cmd), "name": Text(name) })
+  let resp = ctl_checked(repo.root, req, 600000, cmd)?
+  let detail = resp_text(resp, "detail")
+  let oid = resp_text(resp, "commit")
+  match resp_text(resp, "status")
     "landed" =>
-      let oid = match json::string(resp, "commit")
-        Some(s) => s
-        None => ""
       print("landed {oid}")
       Ok(())
+    "synced" =>
+      print("nothing to land; checkout moved up to {oid}")
+      Ok(())
     "nothing" =>
-      print("nothing to commit")
+      print(if cmd == "commit" { "nothing to commit" } else { "nothing to land" })
       Ok(())
     "conflict" =>
-      let cref = match json::string(resp, "ref")
-        Some(s) => s
-        None => ""
-      let detail = match json::string(resp, "detail")
-        Some(s) => s
-        None => ""
-      Err("conflict (saved at {cref}): {detail}")
+      Err("conflict with the main branch in: {detail}\nNothing was landed; your commits are safe on graft/{name}. Inside the checkout, merge the main branch with git, resolve, commit, then run: graft land {name}")
     "blocked" =>
-      let cref = match json::string(resp, "ref")
-        Some(s) => s
-        None => ""
-      let detail = match json::string(resp, "detail")
-        Some(s) => s
-        None => ""
-      Err("main checkout refused fast-forward (saved at {cref}): {detail}")
-    _ => Err("unexpected commit status: {st}")
+      Err("the main checkout refused the update; nothing was landed and your commits are safe on graft/{name}\n{detail}")
+    other => Err("unexpected reply: {other}")
 
-fn cmd_unmount(argv: List<String>) -> Result<Unit, String>
+fn cmd_unmount(exe: String, argv: List<String>) -> Result<Unit, String>
   let name = match argv.get(2)
     Some(s) => s
-    None => return Err("usage: graft unmount <name> [--repo <dir>] [--drop]")
+    None => return Err("usage: graft unmount <name> [--repo <dir>] [--drop [--force]]")
   let repo_arg = match find_flag(argv, "--repo")
     Some(d) => d
     None => os::cwd()
@@ -235,23 +256,31 @@ fn cmd_unmount(argv: List<String>) -> Result<Unit, String>
   let db = store_open(repo.git_dir)?
   let rec_opt = store_get_checkout(db, name)?
   let _ = sql::close(db)
+  let known = match rec_opt
+    Some(_) => true
+    None => false
   let mount_dir = match rec_opt
     Some(r) => r.mount_dir
     None => graft_default_mount_dir(repo.root, name)
-  let _ = unmount_checkout_nfs(mount_dir)
-  if has_flag(argv, "--drop")
-    if daemon_is_alive(repo.root)
-      let req = Object({
-        "cmd": Text("drop"),
-        "name": Text(name),
-      })
-      let _ = ctl_request(repo.root, req, 10000)?
-    else
-      let db2 = store_open(repo.git_dir)?
-      store_delete_checkout(db2, name)?
-      let _ = sql::close(db2)
-      let _ = fs::remove_all(graft_co_dir(repo.git_dir, name))
-  print("unmounted {name}")
+  let drop = has_flag(argv, "--drop")
+  // Dropping deletes the delta, so first make sure nothing in it is unsaved.
+  if drop and known and not has_flag(argv, "--force") and is_mount_point(mount_dir)
+    ensure_daemon(exe, repo.root)?
+    let st = ctl_checked(repo.root, Object({ "cmd": Text("status"), "name": Text(name) }), 60000, "status")?
+    let changes = resp_text(st, "changes")
+    if changes != ""
+      return Err("checkout {name} has uncommitted changes; land them first or pass --force to throw them away\n{changes}")
+  unmount_checkout_nfs(mount_dir)?
+  if drop
+    ensure_daemon(exe, repo.root)?
+    let resp = ctl_checked(repo.root, Object({ "cmd": Text("drop"), "name": Text(name) }), 30000, "drop")?
+    let _ = fs::remove(mount_dir)
+    print("dropped {name}")
+    let note = resp_text(resp, "note")
+    if note != ""
+      print(note)
+  else
+    print("unmounted {name}")
   Ok(())
 
 fn cmd_stop(argv: List<String>) -> Result<Unit, String>
@@ -263,6 +292,8 @@ fn cmd_stop(argv: List<String>) -> Result<Unit, String>
     print("daemon not running")
     return Ok(())
   let _ = ctl_request(repo.root, Object({ "cmd": Text("stop") }), 10000)?
+  if not wait_daemon_gone(repo.root, 300)
+    return Err("the daemon was told to stop but is still running")
   print("stopped")
   Ok(())
 
@@ -297,8 +328,10 @@ fn main() -> Unit
     "co" => cmd_co(exe, argv)
     "ls" => cmd_ls(exe, argv)
     "status" => cmd_status(exe, argv)
-    "commit" => cmd_commit(exe, argv)
-    "unmount" => cmd_unmount(argv)
+    "commit" => cmd_land(exe, argv, "commit")
+    "land" => cmd_land(exe, argv, "land")
+    "sync" => cmd_land(exe, argv, "sync")
+    "unmount" => cmd_unmount(exe, argv)
     "stop" => cmd_stop(argv)
     _ => Err("unknown command: {sub}")
   match res

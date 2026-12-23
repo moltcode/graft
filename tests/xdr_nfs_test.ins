@@ -24,6 +24,18 @@ test path_and_name_guards
   assert(not is_side_name(".gitignore"))
   assert(is_side_path("dir/._file"))
   assert(not is_side_path("dir/file"))
+  // Checkout names double as a branch component and a worktree id.
+  assert(is_valid_checkout_name("agent-a"))
+  assert(is_valid_checkout_name("run_7de1.2"))
+  assert(not is_valid_checkout_name(""))
+  assert(not is_valid_checkout_name(".hidden"))
+  assert(not is_valid_checkout_name("-flag"))
+  assert(not is_valid_checkout_name("a..b"))
+  assert(not is_valid_checkout_name("a.lock"))
+  assert(not is_valid_checkout_name("a/b"))
+  assert(not is_valid_checkout_name("a b"))
+  assert(not is_valid_checkout_name("a~1"))
+  assert(not is_valid_checkout_name("a:b"))
 
 test xdr_roundtrip_and_bounds
   let b = bytes::builder()

@@ -3,6 +3,7 @@ import std::cli
 import std::fs
 import std::fs_watch
 import std::json
+import std::list
 import std::net
 import std::process
 import std::signal
@@ -15,7 +16,17 @@ type VfsMsg
   FsWatchEv(FsEvent)
   ConnEnter(Reply<Bool>)
   ConnLeave
+  CoBriefReq(String, Reply<Option<CoBrief>>)
+  PinEverywhere(List<String>, Reply<Bool>)
+  AdvanceReq(String, String, String, Reply<String>)
+  FlushTick
+  MountsReq(Reply<List<String>>)
   ShutdownNow(Reply<Unit>)
+
+// What a landing needs to know about a checkout, small enough to pass around.
+struct CoBrief
+  base_oid: String
+  mount_dir: String
 
 type DummyMsg
   DummyStop
@@ -29,16 +40,62 @@ fn graft_ctl_sock(repo_root: String) -> String
 fn graft_pid_file(repo_root: String) -> String
   graft_run_dir(repo_root) + "/daemon.pid"
 
-fn mount_checkout_nfs(nfs_sock: String, co_name: String, mount_dir: String) -> Result<Unit, String>
+// True when `dir` is the root of a mounted filesystem.
+fn is_mount_point(dir: String) -> Bool
+  let here = match fs::stat(dir)
+    Ok(st) => st
+    Err(_) => return false
+  let up = match fs::stat(dir + "/..")
+    Ok(st) => st
+    Err(_) => return false
+  here.dev != up.dev
+
+// Mounts the checkout unless it is mounted already. Ok(true) means a new
+// mount was made.
+fn mount_checkout_nfs(nfs_sock: String, co_name: String, mount_dir: String) -> Result<Bool, String>
+  if is_mount_point(mount_dir)
+    return Ok(false)
+  if not fs::exists("/sbin/mount_nfs")
+    return Err("graft can mount checkouts on macOS only for now; this system has no /sbin/mount_nfs")
   fs::mkdir_all(mount_dir)?
-  let opts = "vers=3,tcp,locallocks,intr,deadtimeout=30,nobrowse,port=" + nfs_sock + ",mountport=" + nfs_sock
+  // Leave the bare mount point read-only. If the mount is ever lost, a write
+  // then fails at once instead of landing in an ordinary directory that no
+  // checkout will ever see.
+  let empty_dir = match fs::list_dir(mount_dir)
+    Ok(names) => names.len() == 0
+    Err(_) => false
+  if empty_dir
+    let _ = fs::chmod(mount_dir, 0o555)
+  // nonegnamecache: the client must not remember "no such file", because a
+  // landing or sync can make new files appear from the server side.
+  //
+  // ac*=1800: with the default 5 to 60 seconds the client asks again for the
+  // attributes of every file once a minute, which makes `git status` take
+  // seconds on a large tree whenever it runs after a pause. Nothing changes a
+  // checkout behind the client's back except a landing or sync, and those
+  // tell the client themselves (refresh_client below), so a long cache is safe.
+  // The one thing that can be up to 30 minutes stale is a listing of ignored
+  // build output that the main checkout rewrote.
+  let cache = "acregmin=1800,acregmax=1800,acdirmin=1800,acdirmax=1800"
+  let opts = "vers=3,tcp,locallocks,intr,deadtimeout=60,nobrowse,nonegnamecache," + cache + ",port=" + nfs_sock + ",mountport=" + nfs_sock
   let spec = "<" + nfs_sock + ">:/co/" + co_name
   let r = process::run("/sbin/mount_nfs", ["-o", opts, spec, mount_dir], "/")?
   if r.code != 0
     return Err("mount_nfs failed: " + text::trim(r.stderr))
-  Ok(())
+  Ok(true)
+
+// List every tracked directory once, in the background. A directory listing
+// brings back the attributes of all its entries in one request, so the first
+// `git status` in a new mount finds them cached instead of asking per file
+// (46 ms instead of 6.6 s on a 5,000-file tree).
+fn warm_mount_in_background(mount_dir: String) -> Unit
+  let script = "cd \"$1\" && ( printf '.\\0'; git ls-tree -r -d -z --name-only HEAD ) | xargs -0 -n 64 ls -f"
+  let sh_cmd = "( " + script + " ) >/dev/null 2>&1 </dev/null &"
+  let _ = process::run("/bin/sh", ["-c", sh_cmd, "graft-warm", mount_dir], "/")
 
 fn unmount_checkout_nfs(mount_dir: String) -> Result<Unit, String>
+  if not is_mount_point(mount_dir)
+    return Ok(())
   let r = process::run("/sbin/umount", [mount_dir], "/")?
   if r.code == 0
     return Ok(())
@@ -121,14 +178,14 @@ fn handle_ctl_cmd(eng: VfsEngine, raw: String) -> NfsReply
       match vfs_create_checkout(eng, name, mount_dir)
         Err(e) => NfsReply { packet: bytes(json_err(e)), engine: eng }
         Ok(eng2) =>
-          let base_oid = match eng2.checkouts.get(name)
-            Some(cs) => cs.base_oid
-            None => ""
-          let out = json_ok_map({
-            "name": Text(name),
-            "mount": Text(mount_dir),
-            "base_oid": Text(base_oid),
-          })
+          // An existing checkout keeps the mount point it was made with.
+          let out = match eng2.checkouts.get(name)
+            Some(cs) => json_ok_map({
+              "name": Text(name),
+              "mount": Text(cs.mount_dir),
+              "base_oid": Text(cs.base_oid),
+            })
+            None => json_err("checkout {name} was not created")
           NfsReply { packet: bytes(out), engine: eng2 }
 
     "ls" =>
@@ -144,67 +201,6 @@ fn handle_ctl_cmd(eng: VfsEngine, raw: String) -> NfsReply
       let out = json_ok_map({ "checkouts": Array(items) })
       NfsReply { packet: bytes(out), engine: eng }
 
-    "status" =>
-      let name = match json::string(j, "name")
-        Some(s) => s
-        None => return NfsReply { packet: bytes(json_err("missing name")), engine: eng }
-      match eng.checkouts.get(name)
-        None => NfsReply { packet: bytes(json_err("unknown checkout: " + name)), engine: eng }
-        Some(cs) =>
-          let ws = match store_list_whiteouts(eng.db, name)
-            Ok(xs) => xs
-            Err(e) => return NfsReply { packet: bytes(json_err(e)), engine: eng }
-          match git_collect_delta(eng.repo.root, eng.repo.git_dir, name, cs.base_tree, ws)
-            Err(e) => NfsReply { packet: bytes(json_err(e)), engine: eng }
-            Ok(delta) =>
-              let out = json_ok_map({
-                "name": Text(name),
-                "base_oid": Text(cs.base_oid),
-                "mount": Text(cs.mount_dir),
-                "added": Array(delta.added.map { Text(it) }),
-                "modified": Array(delta.modified.map { Text(it) }),
-                "deleted": Array(delta.deleted.map { Text(it) }),
-              })
-              NfsReply { packet: bytes(out), engine: eng }
-
-    "commit" =>
-      let name = match json::string(j, "name")
-        Some(s) => s
-        None => return NfsReply { packet: bytes(json_err("missing name")), engine: eng }
-      let msg = match json::string(j, "message")
-        Some(s) => s
-        None => return NfsReply { packet: bytes(json_err("missing message")), engine: eng }
-      match vfs_commit_checkout(eng, name, msg)
-        Err(e) => NfsReply { packet: bytes(json_err(e)), engine: eng }
-        Ok(res) => match res.val
-          Some(Landed(oid)) =>
-            let out = json_ok_map({
-              "status": Text("landed"),
-              "commit": Text(oid),
-            })
-            NfsReply { packet: bytes(out), engine: res.engine }
-          Some(LandNothing) =>
-            let out = json_ok_map({ "status": Text("nothing") })
-            NfsReply { packet: bytes(out), engine: res.engine }
-          Some(LandConflict(oid, detail)) =>
-            let out = json_ok_map({
-              "status": Text("conflict"),
-              "commit": Text(oid),
-              "ref": Text("refs/graft/conflicts/" + name),
-              "detail": Text(detail),
-            })
-            NfsReply { packet: bytes(out), engine: res.engine }
-          Some(LandBlocked(oid, detail)) =>
-            let out = json_ok_map({
-              "status": Text("blocked"),
-              "commit": Text(oid),
-              "ref": Text("refs/graft/conflicts/" + name),
-              "detail": Text(detail),
-            })
-            NfsReply { packet: bytes(out), engine: res.engine }
-          None =>
-            NfsReply { packet: bytes(json_err("commit failed")), engine: res.engine }
-
     "drop" =>
       let name = match json::string(j, "name")
         Some(s) => s
@@ -212,8 +208,8 @@ fn handle_ctl_cmd(eng: VfsEngine, raw: String) -> NfsReply
       match vfs_drop_checkout(eng, name)
         Err(e) => NfsReply { packet: bytes(json_err(e)), engine: eng }
         Ok(eng2) =>
-          let empty: Map<String, Json> = {}
-          NfsReply { packet: bytes(json_ok_map(empty)), engine: eng2 }
+          let note = git_worktree_remove(eng2.repo.root, eng2.repo.git_dir, name)
+          NfsReply { packet: bytes(json_ok_map({ "note": Text(note) })), engine: eng2 }
 
     "stop" =>
       NfsReply { packet: bytes(json_ok_map({ "stopping": Boolean(true) })), engine: eng }
@@ -259,6 +255,30 @@ actor vfs_actor(eng: VfsEngine, active_conns: Int, stop_flag: Pid<DummyMsg>) rec
             eng
       vfs_actor(eng2, active_conns, stop_flag)
 
+    CoBriefReq(name, rep) =>
+      let brief = match eng.checkouts.get(name)
+        Some(cs) => Some(CoBrief { base_oid: cs.base_oid, mount_dir: cs.mount_dir })
+        None => None
+      reply(rep, brief)
+      vfs_actor(eng, active_conns, stop_flag)
+
+    PinEverywhere(paths, rep) =>
+      let eng2 = vfs_pin_paths_everywhere(eng, paths)
+      reply(rep, true)
+      vfs_actor(eng2, active_conns, stop_flag)
+
+    AdvanceReq(name, new_oid, tip_oid, rep) =>
+      match vfs_advance_checkout(eng, name, new_oid, tip_oid)
+        Ok(eng2) =>
+          reply(rep, "")
+          vfs_actor(eng2, active_conns, stop_flag)
+        Err(e) =>
+          reply(rep, e)
+          vfs_actor(eng, active_conns, stop_flag)
+
+    FlushTick =>
+      vfs_actor(vfs_flush_handles(eng), active_conns, stop_flag)
+
     ConnEnter(rep) =>
       if active_conns < 64
         reply(rep, true)
@@ -271,12 +291,15 @@ actor vfs_actor(eng: VfsEngine, active_conns: Int, stop_flag: Pid<DummyMsg>) rec
       let next = if active_conns > 0 { active_conns - 1 } else { 0 }
       vfs_actor(eng, next, stop_flag)
 
-    ShutdownNow(rep) =>
+    MountsReq(rep) =>
       let recs = match store_list_checkouts(eng.db)
         Ok(xs) => xs
         Err(_) => []
-      recs.each |rec|
-        let _ = unmount_checkout_nfs(rec.mount_dir)
+      reply(rep, recs.map { it.mount_dir })
+      vfs_actor(eng, active_conns, stop_flag)
+
+    ShutdownNow(rep) =>
+      let _ = vfs_flush_handles(eng)
       let _ = sql::close(eng.db)
       reply(rep, ())
       stop
@@ -297,7 +320,7 @@ fn nfs_conn_loop(conn: TcpConn, vfs: Pid<VfsMsg>) -> Unit
           Err(_) => ()
       None => ()
     Err(e) =>
-      if e == "timeout" and not signal::shutdown_requested()
+      if e == "timeout" and is_alive(vfs)
         nfs_conn_loop(conn, vfs)
 
 actor nfs_conn_actor(conn: TcpConn, vfs: Pid<VfsMsg>) receives DummyMsg
@@ -306,8 +329,10 @@ actor nfs_conn_actor(conn: TcpConn, vfs: Pid<VfsMsg>) receives DummyMsg
   let _ = send(vfs, ConnLeave)
   stop
 
+// The listeners keep accepting until the file server itself stops: while the
+// daemon shuts down it still has to answer the kernel so the unmounts finish.
 fn nfs_accept_loop(listener: TcpListener, vfs: Pid<VfsMsg>, stop_flag: Pid<DummyMsg>) -> Unit
-  if signal::shutdown_requested() or not is_alive(stop_flag)
+  if not is_alive(vfs)
     return ()
   match net::accept(listener, 250)
     Ok(opt) =>
@@ -327,30 +352,255 @@ actor nfs_accept_actor(listener: TcpListener, vfs: Pid<VfsMsg>, stop_flag: Pid<D
   let _ = net::close_listener(listener)
   stop
 
-fn ctl_accept_loop(listener: TcpListener, vfs: Pid<VfsMsg>, stop_flag: Pid<DummyMsg>) -> Unit
-  if signal::shutdown_requested() or not is_alive(stop_flag)
+// ---------------------------------------------------------------------------
+// Landing. This runs in the control connection's own actor, never in the
+// actor that answers NFS requests: git commands here read and write the
+// mounted checkout, and the file server has to stay free to serve them.
+// ---------------------------------------------------------------------------
+
+fn land_lock_wait(f: File, attempts: Int) -> Result<File, String>
+  match fs::flock(f, true, true)
+    Ok(true) => Ok(f)
+    Ok(false) =>
+      if attempts <= 0
+        let _ = fs::close(f)
+        return Err("another landing for this repository is still running")
+      sleep(50ms)
+      land_lock_wait(f, attempts - 1)
+    Err(e) =>
+      let _ = fs::close(f)
+      Err(e)
+
+// Every directory on the way down to each path, deepest last, no repeats.
+fn ancestor_dirs(paths: List<String>, limit: Int) -> List<String>
+  var seen: Map<String, Bool> = {}
+  var out: List<String> = [""]
+  paths.each |p|
+    if out.len() < limit
+      var chain: List<String> = []
+      var cur = rel_parent(p)
+      64.times
+        if cur != "" and not seen.contains(cur)
+          seen = seen.insert(cur, true)
+          chain = [cur] + chain
+          cur = rel_parent(cur)
+      out = out + chain
+  out
+
+// The NFS client caches attributes and directory contents and has no way to
+// hear that the server changed them. After the checkout moves to a new base,
+// tell it, through the mount: setting the time on a directory that gained or
+// lost an entry makes the client drop what it cached for that directory, and
+// setting the access time of a changed file brings its new size and time back
+// in the reply, which makes the client drop the file's cached bytes.
+fn refresh_client(mount_dir: String, changed: List<String>) -> Unit
+  let now_ns = time_now_ms() * 1_000_000
+  ancestor_dirs(changed, 4000).each |d|
+    let abs_dir = if d == "" { mount_dir } else { mount_dir + "/" + d }
+    let _ = fs::utimes(abs_dir, now_ns, now_ns)
+  // Setting only the access time changes nothing on the server (it keeps no
+  // access times) but the reply carries the file's current attributes.
+  list::take(changed, 20000).each |p|
+    let _ = fs::utimes(mount_dir + "/" + p, now_ns, -1)
+
+fn land_advance(repo: RepoInfo, vfs: Pid<VfsMsg>, co: String, brief: CoBrief, new_oid: String, tip: String) -> Result<Unit, String>
+  let changed = match git_diff_names(repo.root, brief.base_oid, new_oid)
+    Ok(xs) => xs
+    Err(_) => []
+  match call(vfs, |r| AdvanceReq(co, new_oid, tip, r), 120s)
+    Ok(msg) => if msg != "" { return Err(msg) }
+    Err(_) => return Err("the daemon did not finish moving the checkout")
+  git_worktree_reset(repo.root, repo.git_dir, co, new_oid)?
+  refresh_client(brief.mount_dir, changed)
+  Ok(())
+
+fn land_locked(
+  repo: RepoInfo,
+  vfs: Pid<VfsMsg>,
+  co: String,
+  brief: CoBrief,
+  msg: Option<String>,
+  sync_only: Bool,
+) -> Result<LandOutcome, String>
+  if not is_mount_point(brief.mount_dir)
+    return Err("checkout {co} is not mounted; run: graft co {co}")
+  // 1. Commit with git itself inside the checkout, so hooks, signing, the
+  //    checkout's own .gitignore and attributes all apply as usual.
+  match msg
+    Some(m) =>
+      let _ = git_run(brief.mount_dir, ["add", "-A"])?
+      let staged = git_code(brief.mount_dir, ["diff", "--cached", "--quiet"])?
+      if staged != 0
+        let _ = git_run(brief.mount_dir, ["commit", "-q", "-m", m])?
+    None =>
+      let dirty = git_run(brief.mount_dir, ["status", "--porcelain"])?
+      if dirty != ""
+        return Err("checkout {co} has uncommitted changes; commit them with git, or run: graft commit {co} -m <message>\n" + dirty)
+  // 2. Where things stand.
+  let tip = git_worktree_tip(repo.root, repo.git_dir, co)?
+  let branch = match git_current_branch(repo.root)
+    Ok(b) => b
+    Err(_) => return Err("the main checkout is not on a branch; check out a branch there before landing")
+  let main_oid = git_head_oid(repo.root)?
+  if tip == main_oid and brief.base_oid == main_oid
+    return Ok(LandNothing)
+  if git_is_ancestor(repo.root, tip, main_oid)
+    // Nothing of ours is missing from the main branch; catch the checkout up.
+    land_advance(repo, vfs, co, brief, main_oid, tip)?
+    return Ok(LandSynced(main_oid))
+  if sync_only
+    return Err("checkout {co} has commits that are not on the main branch; run `git merge` with that branch inside the checkout, or: graft land {co}")
+  // 3. The commit the main branch should move to.
+  let target = match git_land_target(repo.root, co, branch, main_oid, tip)?
+    TargetCommit(oid) => oid
+    TargetConflict(files) => return Ok(LandConflict(files))
+  // 4. Before the main checkout's files change, stop every checkout from
+  //    reading those paths out of the shared workdir.
+  let changed = git_diff_names(repo.root, main_oid, target)?
+  match call(vfs, |r| PinEverywhere(changed, r), 60s)
+    Ok(_) => ()
+    Err(_) => return Err("the daemon did not answer in time; nothing was landed")
+  // 5. Let git move the main checkout. It keeps unrelated unsaved edits and
+  //    refuses, changing nothing, if it would have to overwrite one.
+  let empty_env: Map<String, String> = {}
+  let ff = git_run_bytes(repo.root, ["merge", "--ff-only", "-q", target], empty_env, bytes::empty())?
+  if ff.code != 0
+    return Ok(LandBlocked(text::trim(ff.stderr)))
+  // 6. The checkout now starts from the landed commit.
+  land_advance(repo, vfs, co, brief, target, tip)?
+  Ok(Landed(target))
+
+fn land_checkout(repo: RepoInfo, vfs: Pid<VfsMsg>, co: String, msg: Option<String>, sync_only: Bool) -> Result<LandOutcome, String>
+  let brief = match call(vfs, |r| CoBriefReq(co, r), 30s)
+    Ok(Some(b)) => b
+    Ok(None) => return Err("unknown checkout: {co}")
+    Err(_) => return Err("the daemon did not answer in time")
+  let f = fs::open_rw(graft_lock_path(repo.git_dir), true, false, 0o600)?
+  let lock = land_lock_wait(f, 2400)?
+  let res = land_locked(repo, vfs, co, brief, msg, sync_only)
+  let _ = fs::close(lock)
+  res
+
+fn ctl_land(repo: RepoInfo, vfs: Pid<VfsMsg>, j: Json, cmd: String) -> String
+  let name = match json::string(j, "name")
+    Some(s) => s
+    None => return json_err("missing name")
+  let msg = if cmd == "commit"
+    match json::string(j, "message")
+      Some(m) => Some(m)
+      None => return json_err("missing message")
+  else
+    None
+  match land_checkout(repo, vfs, name, msg, cmd == "sync")
+    Err(e) => json_err(e)
+    Ok(Landed(oid)) => json_ok_map({ "status": Text("landed"), "commit": Text(oid) })
+    Ok(LandSynced(oid)) => json_ok_map({ "status": Text("synced"), "commit": Text(oid) })
+    Ok(LandNothing) => json_ok_map({ "status": Text("nothing") })
+    Ok(LandConflict(files)) => json_ok_map({
+      "status": Text("conflict"),
+      "branch": Text("graft/" + name),
+      "detail": Text(files),
+    })
+    Ok(LandBlocked(detail)) => json_ok_map({
+      "status": Text("blocked"),
+      "branch": Text("graft/" + name),
+      "detail": Text(detail),
+    })
+
+fn ctl_status(repo: RepoInfo, vfs: Pid<VfsMsg>, j: Json) -> String
+  let name = match json::string(j, "name")
+    Some(s) => s
+    None => return json_err("missing name")
+  let brief = match call(vfs, |r| CoBriefReq(name, r), 30s)
+    Ok(Some(b)) => b
+    Ok(None) => return json_err("unknown checkout: " + name)
+    Err(_) => return json_err("the daemon did not answer in time")
+  let tip = match git_worktree_tip(repo.root, repo.git_dir, name)
+    Ok(t) => t
+    Err(e) => return json_err(e)
+  let main_oid = match git_head_oid(repo.root)
+    Ok(h) => h
+    Err(e) => return json_err(e)
+  let ahead = match git_run(repo.root, ["rev-list", "--count", main_oid + ".." + tip])
+    Ok(n) => n
+    Err(_) => "?"
+  let behind = match git_run(repo.root, ["rev-list", "--count", tip + ".." + main_oid])
+    Ok(n) => n
+    Err(_) => "?"
+  let mounted = is_mount_point(brief.mount_dir)
+  let changes = if mounted
+    match git_run(brief.mount_dir, ["status", "--porcelain"])
+      Ok(t) => t
+      Err(e) => return json_err(e)
+  else
+    ""
+  json_ok_map({
+    "name": Text(name),
+    "base_oid": Text(brief.base_oid),
+    "tip": Text(tip),
+    "main": Text(main_oid),
+    "ahead": Text(ahead),
+    "behind": Text(behind),
+    "mount": Text(brief.mount_dir),
+    "mounted": Boolean(mounted),
+    "changes": Text(changes),
+  })
+
+fn ctl_dispatch(repo: RepoInfo, vfs: Pid<VfsMsg>, raw: String) -> String
+  let j = match json::decode(raw)
+    Ok(v) => v
+    Err(e) => return json_err("bad json: " + e)
+  let cmd = match json::string(j, "cmd")
+    Some(s) => s
+    None => return json_err("missing cmd")
+  if cmd == "ping"
+    return json_ok_map({ "pid": Integer(cli::pid()), "repo": Text(repo.root) })
+  if cmd == "commit" or cmd == "land" or cmd == "sync"
+    return ctl_land(repo, vfs, j, cmd)
+  if cmd == "status"
+    return ctl_status(repo, vfs, j)
+  match call(vfs, |r| CtlCmd(raw, r), 120s)
+    Ok(resp) => resp
+    Err(_) => json_err("the daemon did not answer in time")
+
+// One actor per control connection, so a long landing never keeps a ping,
+// a status or another checkout's command waiting.
+actor ctl_conn_actor(conn: TcpConn, repo: RepoInfo, vfs: Pid<VfsMsg>) receives DummyMsg
+  match ctl_read_frame(conn, 5000)
+    Ok(Some(req)) =>
+      let _ = ctl_send_frame(conn, ctl_dispatch(repo, vfs, req))
+    _ => ()
+  let _ = net::close(conn)
+  stop
+
+fn ctl_accept_loop(listener: TcpListener, repo: RepoInfo, vfs: Pid<VfsMsg>, stop_flag: Pid<DummyMsg>) -> Unit
+  if not is_alive(vfs)
     return ()
   match net::accept(listener, 250)
     Ok(opt) =>
       match opt
         Some(conn) =>
-          match ctl_read_frame(conn, 5000)
-            Ok(fopt) => match fopt
-              Some(req) =>
-                match call(vfs, |r| CtlCmd(req, r), 60s)
-                  Ok(resp) =>
-                    let _ = ctl_send_frame(conn, resp)
-                  Err(_) => ()
-              None => ()
-            Err(_) => ()
-          let _ = net::close(conn)
+          let _ = spawn ctl_conn_actor(conn, repo, vfs)
         None => ()
-      ctl_accept_loop(listener, vfs, stop_flag)
+      ctl_accept_loop(listener, repo, vfs, stop_flag)
     Err(_) => ()
 
-actor ctl_accept_actor(listener: TcpListener, vfs: Pid<VfsMsg>, stop_flag: Pid<DummyMsg>) receives DummyMsg
-  ctl_accept_loop(listener, vfs, stop_flag)
+actor ctl_accept_actor(listener: TcpListener, repo: RepoInfo, vfs: Pid<VfsMsg>, stop_flag: Pid<DummyMsg>) receives DummyMsg
+  ctl_accept_loop(listener, repo, vfs, stop_flag)
   let _ = net::close_listener(listener)
+  stop
+
+// Saves newly made file handles ten times a second, so a daemon that is
+// killed loses at most the handles of the last 100 ms.
+fn flush_tick_loop(vfs: Pid<VfsMsg>, stop_flag: Pid<DummyMsg>) -> Unit
+  if signal::shutdown_requested() or not is_alive(stop_flag) or not is_alive(vfs)
+    return ()
+  sleep(100ms)
+  let _ = send(vfs, FlushTick)
+  flush_tick_loop(vfs, stop_flag)
+
+actor flush_tick_actor(vfs: Pid<VfsMsg>, stop_flag: Pid<DummyMsg>) receives DummyMsg
+  flush_tick_loop(vfs, stop_flag)
   stop
 
 fn wait_for_shutdown(stop_flag: Pid<DummyMsg>) -> Unit
@@ -364,6 +614,13 @@ fn run_daemon(repo_dir: String) -> Result<Unit, String>
   let repo = git_discover_repo(repo_dir)?
   let run_dir = graft_run_dir(repo.root)
   ensure_dir_0700(run_dir)?
+  // One daemon per repository: a second one would take over the sockets and
+  // serve the same checkouts from a second copy of their state.
+  let inst_lock = fs::open_rw(run_dir + "/daemon.lock", true, false, 0o600)?
+  match fs::flock(inst_lock, true, true)
+    Ok(true) => ()
+    Ok(false) => return Err("a graft daemon already serves {repo.root}")
+    Err(e) => return Err(e)
   let db = store_open(repo.git_dir)?
   let eng = vfs_init(repo, db)?
   let nfs_sock = graft_nfs_sock(repo.root)
@@ -381,17 +638,27 @@ fn run_daemon(repo_dir: String) -> Result<Unit, String>
   // Watch main workdir so human edits get pinned for active checkouts
   let watcher_res = fs_watch::start_into(repo.root, |e| FsWatchEv(e), vfs)
   let _ = spawn nfs_accept_actor(nfs_listener, vfs, stop_flag)
-  let _ = spawn ctl_accept_actor(ctl_listener, vfs, stop_flag)
+  let _ = spawn ctl_accept_actor(ctl_listener, repo, vfs, stop_flag)
+  let _ = spawn flush_tick_actor(vfs, stop_flag)
 
   wait_for_shutdown(stop_flag)
+
+  // Unmount from here, not from the file-serving actor: an unmount makes the
+  // kernel send its last requests, and that actor has to be free to answer.
+  let mounts = match call(vfs, |r| MountsReq(r), 10s)
+    Ok(xs) => xs
+    Err(_) => []
+  mounts.each |m|
+    let _ = unmount_checkout_nfs(m)
 
   match watcher_res
     Ok(w) => fs_watch::close(w)
     Err(_) => ()
+  let _ = call(vfs, |r| ShutdownNow(r), 10s)
   let _ = net::close_listener(nfs_listener)
   let _ = net::close_listener(ctl_listener)
-  let _ = call(vfs, |r| ShutdownNow(r), 10s)
   let _ = fs::remove(nfs_sock)
   let _ = fs::remove(ctl_sock)
   let _ = fs::remove(graft_pid_file(repo.root))
+  let _ = fs::close(inst_lock)
   Ok(())

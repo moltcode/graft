@@ -246,14 +246,15 @@ fn handle_nfs3(eng: VfsEngine, call: RpcCall) -> NfsReply
       let r = vfs_lookup(eng, fh.val, nm.val)
       let b = bytes::builder()
       bytes::push_u32_be(b, r.status)
+      // The directory's attributes are optional here and cost extra lstats on
+      // the busiest request, so they are left out on both outcomes.
       match r.val
         Some(out) =>
           bytes::push_xdr_opaque(b, out.handle)
           nfs_push_post_op_attr(b, Some(out.attr))
-          nfs_push_post_op_attr(b, Some(out.dir_attr))
+          nfs_push_post_op_attr(b, None)
         None =>
-          let dr = vfs_getattr(r.engine, fh.val)
-          nfs_push_post_op_attr(b, dr.val)
+          nfs_push_post_op_attr(b, None)
       NfsReply { packet: rpc_reply_ok(call.xid, bytes::finish(b)), engine: r.engine }
 
     4 => // NFSPROC3_ACCESS
@@ -440,6 +441,16 @@ fn handle_nfs3(eng: VfsEngine, call: RpcCall) -> NfsReply
           nfs_push_wcc_data(b, dr.val)
       NfsReply { packet: rpc_reply_ok(call.xid, bytes::finish(b)), engine: r.engine }
 
+    11 => // NFSPROC3_MKNOD: device nodes, FIFOs and sockets are not kept in a checkout
+      let fh = match xdr_read_opaque(call.body, 64)
+        Ok(f) => f
+        Err(_) => return NfsReply { packet: rpc_reply_err(call.xid, 4), engine: eng }
+      let dr = vfs_getattr(eng, fh.val)
+      let b = bytes::builder()
+      bytes::push_u32_be(b, nfs_err_notsupp())
+      nfs_push_wcc_data(b, dr.val)
+      NfsReply { packet: rpc_reply_ok(call.xid, bytes::finish(b)), engine: dr.engine }
+
     12 => // NFSPROC3_REMOVE
       let fh = match xdr_read_opaque(call.body, 64)
         Ok(f) => f
@@ -487,6 +498,25 @@ fn handle_nfs3(eng: VfsEngine, call: RpcCall) -> NfsReply
       nfs_push_wcc_data(b, d1.val)
       nfs_push_wcc_data(b, d2.val)
       NfsReply { packet: rpc_reply_ok(call.xid, bytes::finish(b)), engine: d2.engine }
+
+    15 => // NFSPROC3_LINK
+      let fh = match xdr_read_opaque(call.body, 64)
+        Ok(f) => f
+        Err(_) => return NfsReply { packet: rpc_reply_err(call.xid, 4), engine: eng }
+      let dfh = match xdr_read_opaque(fh.next, 64)
+        Ok(f) => f
+        Err(_) => return NfsReply { packet: rpc_reply_err(call.xid, 4), engine: eng }
+      let nm = match xdr_read_string(dfh.next, 255)
+        Ok(n) => n
+        Err(_) => return NfsReply { packet: rpc_reply_err(call.xid, 4), engine: eng }
+      let r = vfs_link(eng, fh.val, dfh.val, nm.val)
+      let fa = vfs_getattr(r.engine, fh.val)
+      let da = vfs_getattr(fa.engine, dfh.val)
+      let b = bytes::builder()
+      bytes::push_u32_be(b, r.status)
+      nfs_push_post_op_attr(b, fa.val)
+      nfs_push_wcc_data(b, da.val)
+      NfsReply { packet: rpc_reply_ok(call.xid, bytes::finish(b)), engine: da.engine }
 
     16 => // NFSPROC3_READDIR
       let fh = match xdr_read_opaque(call.body, 64)

@@ -92,7 +92,12 @@ EOF
 # Build ASan+UBSan objects once in bin/asan-objs
 mkdir -p bin/asan-objs
 ASAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1"
-if [ ! -f bin/asan-objs/libinstarrt_asan.a ] || [ "$INSTAR_DIR/value.c" -nt bin/asan-objs/libinstarrt_asan.a ]; then
+# Rebuild when any runtime source is newer than the archive, not only value.c.
+STALE=1
+if [ -f bin/asan-objs/libinstarrt_asan.a ]; then
+    STALE=$(find "$INSTAR_DIR/value.c" "$INSTAR_DIR/value.h" "$INSTAR_DIR/runtime" -type f -newer bin/asan-objs/libinstarrt_asan.a 2>/dev/null | wc -l | tr -d ' ')
+fi
+if [ "$STALE" != "0" ]; then
     $CC $SDK -std=c11 $ASAN_FLAGS -I"$INSTAR_DIR" -c "$INSTAR_DIR/value.c" -o bin/asan-objs/value.o
     $CC $SDK -O1 -c "$ASM_SRC" -o bin/asan-objs/ctx.o
     OBJS="bin/asan-objs/ctx.o"

@@ -2,6 +2,7 @@ import std::bytes
 import std::crypto
 import std::fs
 import std::json
+import std::list
 import std::sql
 import std::text
 
@@ -17,13 +18,23 @@ struct HandleRec
   rel_path: String
   fileid: Int
 
+// A checkout name is also a git branch component (graft/<name>) and a
+// worktree id, so it is kept to letters, digits, '.', '_' and '-'.
+fn is_checkout_name_byte(c: Int) -> Bool
+  (c >= 0x30 and c <= 0x39) or (c >= 0x41 and c <= 0x5A) or (c >= 0x61 and c <= 0x7A) or c == 0x2E or c == 0x5F or c == 0x2D
+
 fn is_valid_checkout_name(name: String) -> Bool
   if name.len() == 0 or name.len() > 64 { return false }
-  if name == "." or name == ".." { return false }
-  if bytes::index_of_byte(bytes(name), 0, 0) >= 0 { return false }
-  if name.contains("/") or name.contains("\\") or name.contains(" ") { return false }
-  if text::lower_ascii(name) == ".git" { return false }
-  true
+  if starts_with(name, ".") or starts_with(name, "-") { return false }
+  if ends_with(name, ".") or ends_with(name, ".lock") { return false }
+  if name.contains("..") { return false }
+  let raw = bytes(name)
+  var ok = true
+  raw.len().times |i|
+    match raw.get(i)
+      Some(c) => if not is_checkout_name_byte(c) { ok = false }
+      None => { ok = false }
+  ok
 
 fn is_valid_name(name: String) -> Bool
   if name.len() == 0 or name.len() > 255 { return false }
@@ -81,6 +92,17 @@ fn graft_side_dir(git_dir: String, co: String) -> String
 
 fn graft_lock_path(git_dir: String) -> String
   git_dir + "/graft/land.lock"
+
+// Each checkout is a real linked git worktree: its admin directory holds the
+// index and HEAD, and the mount serves a virtual .git file that points here.
+fn graft_admin_dir(git_dir: String, co: String) -> String
+  git_dir + "/worktrees/graft-" + co
+
+fn graft_branch_ref(co: String) -> String
+  "refs/heads/graft/" + co
+
+fn graft_gitfile_text(git_dir: String, co: String) -> String
+  "gitdir: " + graft_admin_dir(git_dir, co) + "\n"
 
 fn graft_db_path(git_dir: String) -> String
   git_dir + "/graft/graft.db"
@@ -196,8 +218,19 @@ fn store_delete_checkout(db: SqlDb, name: String) -> Result<Unit, String>
   let _ = sql::exec(db, "DELETE FROM checkouts WHERE name = ?", [sql::s(name)])?
   Ok(())
 
+// File ids the daemon makes up start here, far above any real inode number,
+// because a file still served from the shared workdir reports that file's own
+// inode number (see vfs_pick_fileid).
+fn graft_seq_fileid_base() -> Int
+  0x1000_0000_0000
+
 fn store_max_fileid(db: SqlDb) -> Result<Int, String>
-  sql::scalar_int(db, "SELECT COALESCE(MAX(fileid), 100) AS v FROM handles", [], "v")
+  sql::scalar_int(
+    db,
+    "SELECT COALESCE(MAX(fileid), ?) AS v FROM handles WHERE fileid >= ?",
+    [sql::i(graft_seq_fileid_base()), sql::i(graft_seq_fileid_base())],
+    "v",
+  )
 
 fn store_insert_handle(db: SqlDb, rec: HandleRec) -> Result<Unit, String>
   let _ = sql::exec(
@@ -247,12 +280,31 @@ fn store_lookup_handle(db: SqlDb, handle_hex: String) -> Result<Option<HandleRec
     [sql::s(handle_hex)],
   )
 
-fn store_load_handles(db: SqlDb) -> Result<List<HandleRec>, String>
-  sql::query_as<HandleRec>(
+// sql::query stops at 10,000 rows, and a real repository has more files than
+// that, so the big tables are read a page at a time, in key order.
+fn store_load_handles_from(db: SqlDb, after_hex: String, acc: List<HandleRec>) -> Result<List<HandleRec>, String>
+  let page = sql::query_as<HandleRec>(
     db,
-    "SELECT handle_hex, checkout, rel_path, fileid FROM handles",
-    [],
-  )
+    "SELECT handle_hex, checkout, rel_path, fileid FROM handles WHERE handle_hex > ? ORDER BY handle_hex LIMIT 5000",
+    [sql::s(after_hex)],
+  )?
+  match list::last(page)
+    None => Ok(acc)
+    Some(tail) => store_load_handles_from(db, tail.handle_hex, acc + page)
+
+fn store_load_handles(db: SqlDb) -> Result<List<HandleRec>, String>
+  store_load_handles_from(db, "", [])
+
+fn store_list_paths_from(db: SqlDb, table: String, co: String, after_path: String, acc: List<String>) -> Result<List<String>, String>
+  let rows = sql::query(
+    db,
+    "SELECT rel_path FROM " + table + " WHERE checkout = ? AND rel_path > ? ORDER BY rel_path LIMIT 5000",
+    [sql::s(co), sql::s(after_path)],
+  )?
+  let page = rows.map { match json::string(it, "rel_path") { Some(p) => p, None => "" } }.keep { it != "" }
+  match list::last(page)
+    None => Ok(acc)
+    Some(tail) => store_list_paths_from(db, table, co, tail, acc + page)
 
 fn store_add_whiteout(db: SqlDb, co: String, rel_path: String) -> Result<Unit, String>
   let _ = sql::exec(
@@ -275,8 +327,30 @@ fn store_clear_whiteouts(db: SqlDb, co: String) -> Result<Unit, String>
   Ok(())
 
 fn store_list_whiteouts(db: SqlDb, co: String) -> Result<List<String>, String>
-  let rows = sql::query(db, "SELECT rel_path FROM whiteouts WHERE checkout = ? ORDER BY rel_path ASC", [sql::s(co)])?
-  Ok(rows.map { match json::string(it, "rel_path") { Some(p) => p, None => "" } }.keep { it != "" })
+  store_list_paths_from(db, "whiteouts", co, "", [])
+
+fn store_delete_handle(db: SqlDb, handle_hex: String) -> Result<Unit, String>
+  let _ = sql::exec(db, "DELETE FROM handles WHERE handle_hex = ?", [sql::s(handle_hex)])?
+  Ok(())
+
+// Point existing handles at their new paths after a rename. REPLACE drops a
+// stale row that still holds the destination path.
+fn store_move_handles_tx(tx: SqlDb, recs: List<HandleRec>) -> Result<Unit, String>
+  var err_msg = ""
+  recs.each |rec|
+    if err_msg == ""
+      match sql::exec(
+        tx,
+        "UPDATE OR REPLACE handles SET rel_path = ? WHERE handle_hex = ?",
+        [sql::s(rec.rel_path), sql::s(rec.handle_hex)],
+      )
+        Ok(_) => ()
+        Err(e) => { err_msg = e }
+  if err_msg != "" { Err(err_msg) } else { Ok(()) }
+
+fn store_move_handles(db: SqlDb, recs: List<HandleRec>) -> Result<Unit, String>
+  if recs.len() == 0 { return Ok(()) }
+  sql::transaction(db, |tx| store_move_handles_tx(tx, recs))
 
 fn store_add_pin(db: SqlDb, co: String, rel_path: String) -> Result<Unit, String>
   let _ = sql::exec(
@@ -291,5 +365,4 @@ fn store_clear_pins(db: SqlDb, co: String) -> Result<Unit, String>
   Ok(())
 
 fn store_list_pins(db: SqlDb, co: String) -> Result<List<String>, String>
-  let rows = sql::query(db, "SELECT rel_path FROM pinned WHERE checkout = ?", [sql::s(co)])?
-  Ok(rows.map { match json::string(it, "rel_path") { Some(p) => p, None => "" } }.keep { it != "" })
+  store_list_paths_from(db, "pinned", co, "", [])

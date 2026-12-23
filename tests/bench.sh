@@ -13,6 +13,8 @@ cleanup() {
     "$GRAFT" unmount bench --repo "$REPO" --drop 2>/dev/null || true
     "$GRAFT" stop --repo "$REPO" 2>/dev/null || true
     /sbin/umount -f "$MNT" 2>/dev/null || true
+    RUN=$(python3 -c 'import hashlib,os,sys; print(os.path.join(os.environ["HOME"],".graft","run",hashlib.sha256(os.path.realpath(sys.argv[1]).encode()).hexdigest()[:12]))' "$REPO" 2>/dev/null || true)
+    case "$RUN" in "$HOME"/.graft/run/?*) rm -rf "$RUN" ;; esac
     rm -rf "$T"
 }
 trap cleanup EXIT
@@ -47,6 +49,8 @@ def walk_stat(root):
         if ".git" in dns:
             dns.remove(".git")
         for fn in fns:
+            if fn == ".git":      # the checkout's .git is a one-line file
+                continue
             os.lstat(os.path.join(dp, fn))
             n += 1
     return n
