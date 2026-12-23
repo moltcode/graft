@@ -1,0 +1,397 @@
+import std::bytes
+import std::cli
+import std::fs
+import std::fs_watch
+import std::json
+import std::net
+import std::process
+import std::signal
+import std::sql
+import std::text
+
+type VfsMsg
+  RpcReq(Bytes, Reply<Bytes>)
+  CtlCmd(String, Reply<String>)
+  FsWatchEv(FsEvent)
+  ConnEnter(Reply<Bool>)
+  ConnLeave
+  ShutdownNow(Reply<Unit>)
+
+type DummyMsg
+  DummyStop
+
+fn graft_nfs_sock(repo_root: String) -> String
+  graft_run_dir(repo_root) + "/n.sock"
+
+fn graft_ctl_sock(repo_root: String) -> String
+  graft_run_dir(repo_root) + "/c.sock"
+
+fn graft_pid_file(repo_root: String) -> String
+  graft_run_dir(repo_root) + "/daemon.pid"
+
+fn mount_checkout_nfs(nfs_sock: String, co_name: String, mount_dir: String) -> Result<Unit, String>
+  fs::mkdir_all(mount_dir)?
+  let opts = "vers=3,tcp,locallocks,intr,deadtimeout=30,nobrowse,port=" + nfs_sock + ",mountport=" + nfs_sock
+  let spec = "<" + nfs_sock + ">:/co/" + co_name
+  let r = process::run("/sbin/mount_nfs", ["-o", opts, spec, mount_dir], "/")?
+  if r.code != 0
+    return Err("mount_nfs failed: " + text::trim(r.stderr))
+  Ok(())
+
+fn unmount_checkout_nfs(mount_dir: String) -> Result<Unit, String>
+  let r = process::run("/sbin/umount", [mount_dir], "/")?
+  if r.code == 0
+    return Ok(())
+  let r2 = process::run("/sbin/umount", ["-f", mount_dir], "/")?
+  if r2.code == 0
+    return Ok(())
+  Err("umount failed: " + text::trim(r2.stderr))
+
+fn ctl_send_frame(conn: TcpConn, text_body: String) -> Result<Unit, String>
+  let raw = bytes(text_body)
+  let frame = bytes::concat(bytes::u32_be(raw.len()), raw)
+  net::write_all(conn, frame)
+
+fn ctl_read_frame(conn: TcpConn, timeout_ms: Int) -> Result<Option<String>, String>
+  let hdr = net::read_exact(conn, 4, timeout_ms)?
+  match hdr
+    None => Ok(None)
+    Some(h) =>
+      let n = match bytes::read_u32_be(h, 0)
+        Some(v) => v
+        None => return Err("invalid control frame length")
+      if n < 0 or n > 1_048_576
+        return Err("control frame exceeds limit")
+      if n == 0
+        return Ok(Some(""))
+      match net::read_exact(conn, n, timeout_ms)?
+        None => Err("truncated control frame")
+        Some(body) => match utf8(body)
+          Some(s) => Ok(Some(s))
+          None => Err("control frame not UTF-8")
+
+fn ctl_request(repo_root: String, payload: Json, timeout_ms: Int) -> Result<Json, String>
+  let sock = graft_ctl_sock(repo_root)
+  let conn = net::connect_unix(sock, timeout_ms)?
+  let send_res = ctl_send_frame(conn, json::encode(payload))
+  match send_res
+    Err(e) =>
+      let _ = net::close(conn)
+      Err(e)
+    Ok(_) =>
+      let rep = ctl_read_frame(conn, timeout_ms)
+      let _ = net::close(conn)
+      match rep
+        Err(e) => Err(e)
+        Ok(opt) => match opt
+          None => Err("daemon closed control connection")
+          Some(s) => json::decode(s)
+
+fn json_err(msg: String) -> String
+  json::encode(Object({
+    "ok": Boolean(false),
+    "error": Text(msg),
+  }))
+
+fn json_ok_map(fields: Map<String, Json>) -> String
+  json::encode(Object(fields.insert("ok", Boolean(true))))
+
+fn handle_ctl_cmd(eng: VfsEngine, raw: String) -> NfsReply
+  let j = match json::decode(raw)
+    Ok(v) => v
+    Err(e) => return NfsReply { packet: bytes(json_err("bad json: " + e)), engine: eng }
+  let cmd = match json::string(j, "cmd")
+    Some(s) => s
+    None => return NfsReply { packet: bytes(json_err("missing cmd")), engine: eng }
+  match cmd
+    "ping" =>
+      let out = json_ok_map({
+        "pid": Integer(cli::pid()),
+        "repo": Text(eng.repo.root),
+      })
+      NfsReply { packet: bytes(out), engine: eng }
+
+    "co" =>
+      let name = match json::string(j, "name")
+        Some(s) => s
+        None => return NfsReply { packet: bytes(json_err("missing name")), engine: eng }
+      let mount_dir = match json::string(j, "mount")
+        Some(s) => if s == "" { graft_default_mount_dir(eng.repo.root, name) } else { s }
+        None => graft_default_mount_dir(eng.repo.root, name)
+      match vfs_create_checkout(eng, name, mount_dir)
+        Err(e) => NfsReply { packet: bytes(json_err(e)), engine: eng }
+        Ok(eng2) =>
+          let base_oid = match eng2.checkouts.get(name)
+            Some(cs) => cs.base_oid
+            None => ""
+          let out = json_ok_map({
+            "name": Text(name),
+            "mount": Text(mount_dir),
+            "base_oid": Text(base_oid),
+          })
+          NfsReply { packet: bytes(out), engine: eng2 }
+
+    "ls" =>
+      let recs = match store_list_checkouts(eng.db)
+        Ok(xs) => xs
+        Err(e) => return NfsReply { packet: bytes(json_err(e)), engine: eng }
+      let items = recs.map |rec|
+        Object({
+          "name": Text(rec.name),
+          "base_oid": Text(rec.base_oid),
+          "mount": Text(rec.mount_dir),
+        })
+      let out = json_ok_map({ "checkouts": Array(items) })
+      NfsReply { packet: bytes(out), engine: eng }
+
+    "status" =>
+      let name = match json::string(j, "name")
+        Some(s) => s
+        None => return NfsReply { packet: bytes(json_err("missing name")), engine: eng }
+      match eng.checkouts.get(name)
+        None => NfsReply { packet: bytes(json_err("unknown checkout: " + name)), engine: eng }
+        Some(cs) =>
+          let ws = match store_list_whiteouts(eng.db, name)
+            Ok(xs) => xs
+            Err(e) => return NfsReply { packet: bytes(json_err(e)), engine: eng }
+          match git_collect_delta(eng.repo.root, eng.repo.git_dir, name, cs.base_tree, ws)
+            Err(e) => NfsReply { packet: bytes(json_err(e)), engine: eng }
+            Ok(delta) =>
+              let out = json_ok_map({
+                "name": Text(name),
+                "base_oid": Text(cs.base_oid),
+                "mount": Text(cs.mount_dir),
+                "added": Array(delta.added.map { Text(it) }),
+                "modified": Array(delta.modified.map { Text(it) }),
+                "deleted": Array(delta.deleted.map { Text(it) }),
+              })
+              NfsReply { packet: bytes(out), engine: eng }
+
+    "commit" =>
+      let name = match json::string(j, "name")
+        Some(s) => s
+        None => return NfsReply { packet: bytes(json_err("missing name")), engine: eng }
+      let msg = match json::string(j, "message")
+        Some(s) => s
+        None => return NfsReply { packet: bytes(json_err("missing message")), engine: eng }
+      match vfs_commit_checkout(eng, name, msg)
+        Err(e) => NfsReply { packet: bytes(json_err(e)), engine: eng }
+        Ok(res) => match res.val
+          Some(Landed(oid)) =>
+            let out = json_ok_map({
+              "status": Text("landed"),
+              "commit": Text(oid),
+            })
+            NfsReply { packet: bytes(out), engine: res.engine }
+          Some(LandNothing) =>
+            let out = json_ok_map({ "status": Text("nothing") })
+            NfsReply { packet: bytes(out), engine: res.engine }
+          Some(LandConflict(oid, detail)) =>
+            let out = json_ok_map({
+              "status": Text("conflict"),
+              "commit": Text(oid),
+              "ref": Text("refs/graft/conflicts/" + name),
+              "detail": Text(detail),
+            })
+            NfsReply { packet: bytes(out), engine: res.engine }
+          Some(LandBlocked(oid, detail)) =>
+            let out = json_ok_map({
+              "status": Text("blocked"),
+              "commit": Text(oid),
+              "ref": Text("refs/graft/conflicts/" + name),
+              "detail": Text(detail),
+            })
+            NfsReply { packet: bytes(out), engine: res.engine }
+          None =>
+            NfsReply { packet: bytes(json_err("commit failed")), engine: res.engine }
+
+    "drop" =>
+      let name = match json::string(j, "name")
+        Some(s) => s
+        None => return NfsReply { packet: bytes(json_err("missing name")), engine: eng }
+      match vfs_drop_checkout(eng, name)
+        Err(e) => NfsReply { packet: bytes(json_err(e)), engine: eng }
+        Ok(eng2) =>
+          let empty: Map<String, Json> = {}
+          NfsReply { packet: bytes(json_ok_map(empty)), engine: eng2 }
+
+    "stop" =>
+      NfsReply { packet: bytes(json_ok_map({ "stopping": Boolean(true) })), engine: eng }
+
+    _ =>
+      NfsReply { packet: bytes(json_err("unknown cmd: " + cmd)), engine: eng }
+
+fn strip_repo_prefix(repo_root: String, abs_path: String) -> String
+  let prefix = repo_root + "/"
+  if starts_with(abs_path, prefix)
+    match bytes::drop(bytes(abs_path), prefix.len())
+      Some(b) => match utf8(b)
+        Some(s) => s
+        None => ""
+      None => ""
+  else
+    ""
+
+actor vfs_actor(eng: VfsEngine, active_conns: Int, stop_flag: Pid<DummyMsg>) receives VfsMsg
+  receive
+    RpcReq(raw, rep) =>
+      let r = dispatch_rpc(eng, raw)
+      reply(rep, r.packet)
+      vfs_actor(r.engine, active_conns, stop_flag)
+
+    CtlCmd(raw, rep) =>
+      let r = handle_ctl_cmd(eng, raw)
+      let out_str = match utf8(r.packet)
+        Some(s) => s
+        None => json_err("encoding error")
+      reply(rep, out_str)
+      if out_str.contains("\"stopping\":true")
+        let _ = send(stop_flag, DummyStop)
+      vfs_actor(r.engine, active_conns, stop_flag)
+
+    FsWatchEv(ev) =>
+      let eng2 = match ev
+        FsChanged(_, abs_path, _) =>
+          let rel = strip_repo_prefix(eng.repo.root, abs_path)
+          if rel != "" and not starts_with(rel, ".git/") and rel != ".git"
+            vfs_pin_path_all(eng, rel, "")
+          else
+            eng
+      vfs_actor(eng2, active_conns, stop_flag)
+
+    ConnEnter(rep) =>
+      if active_conns < 64
+        reply(rep, true)
+        vfs_actor(eng, active_conns + 1, stop_flag)
+      else
+        reply(rep, false)
+        vfs_actor(eng, active_conns, stop_flag)
+
+    ConnLeave =>
+      let next = if active_conns > 0 { active_conns - 1 } else { 0 }
+      vfs_actor(eng, next, stop_flag)
+
+    ShutdownNow(rep) =>
+      let recs = match store_list_checkouts(eng.db)
+        Ok(xs) => xs
+        Err(_) => []
+      recs.each |rec|
+        let _ = unmount_checkout_nfs(rec.mount_dir)
+      let _ = sql::close(eng.db)
+      reply(rep, ())
+      stop
+
+actor stop_watcher() receives DummyMsg
+  receive
+    DummyStop => stop
+
+fn nfs_conn_loop(conn: TcpConn, vfs: Pid<VfsMsg>) -> Unit
+  match rpc_read_record(conn, 2000)
+    Ok(opt) => match opt
+      Some(msg) =>
+        match call(vfs, |r| RpcReq(msg, r), 30s)
+          Ok(reply_pkt) =>
+            match net::write_all(conn, reply_pkt)
+              Ok(_) => nfs_conn_loop(conn, vfs)
+              Err(_) => ()
+          Err(_) => ()
+      None => ()
+    Err(e) =>
+      if e == "timeout" and not signal::shutdown_requested()
+        nfs_conn_loop(conn, vfs)
+
+actor nfs_conn_actor(conn: TcpConn, vfs: Pid<VfsMsg>) receives DummyMsg
+  nfs_conn_loop(conn, vfs)
+  let _ = net::close(conn)
+  let _ = send(vfs, ConnLeave)
+  stop
+
+fn nfs_accept_loop(listener: TcpListener, vfs: Pid<VfsMsg>, stop_flag: Pid<DummyMsg>) -> Unit
+  if signal::shutdown_requested() or not is_alive(stop_flag)
+    return ()
+  match net::accept(listener, 250)
+    Ok(opt) =>
+      match opt
+        Some(conn) =>
+          match call(vfs, |r| ConnEnter(r), 5s)
+            Ok(true) =>
+              let _ = spawn nfs_conn_actor(conn, vfs)
+            _ =>
+              let _ = net::close(conn)
+        None => ()
+      nfs_accept_loop(listener, vfs, stop_flag)
+    Err(_) => ()
+
+actor nfs_accept_actor(listener: TcpListener, vfs: Pid<VfsMsg>, stop_flag: Pid<DummyMsg>) receives DummyMsg
+  nfs_accept_loop(listener, vfs, stop_flag)
+  let _ = net::close_listener(listener)
+  stop
+
+fn ctl_accept_loop(listener: TcpListener, vfs: Pid<VfsMsg>, stop_flag: Pid<DummyMsg>) -> Unit
+  if signal::shutdown_requested() or not is_alive(stop_flag)
+    return ()
+  match net::accept(listener, 250)
+    Ok(opt) =>
+      match opt
+        Some(conn) =>
+          match ctl_read_frame(conn, 5000)
+            Ok(fopt) => match fopt
+              Some(req) =>
+                match call(vfs, |r| CtlCmd(req, r), 60s)
+                  Ok(resp) =>
+                    let _ = ctl_send_frame(conn, resp)
+                  Err(_) => ()
+              None => ()
+            Err(_) => ()
+          let _ = net::close(conn)
+        None => ()
+      ctl_accept_loop(listener, vfs, stop_flag)
+    Err(_) => ()
+
+actor ctl_accept_actor(listener: TcpListener, vfs: Pid<VfsMsg>, stop_flag: Pid<DummyMsg>) receives DummyMsg
+  ctl_accept_loop(listener, vfs, stop_flag)
+  let _ = net::close_listener(listener)
+  stop
+
+fn wait_for_shutdown(stop_flag: Pid<DummyMsg>) -> Unit
+  if signal::shutdown_requested() or not is_alive(stop_flag)
+    return ()
+  let _ = signal::wait_shutdown(200)
+  wait_for_shutdown(stop_flag)
+
+fn run_daemon(repo_dir: String) -> Result<Unit, String>
+  let _ = signal::trap_shutdown()?
+  let repo = git_discover_repo(repo_dir)?
+  let run_dir = graft_run_dir(repo.root)
+  ensure_dir_0700(run_dir)?
+  let db = store_open(repo.git_dir)?
+  let eng = vfs_init(repo, db)?
+  let nfs_sock = graft_nfs_sock(repo.root)
+  let ctl_sock = graft_ctl_sock(repo.root)
+  let nfs_listener = net::listen_unix(nfs_sock)?
+  let ctl_listener = match net::listen_unix(ctl_sock)
+    Ok(l) => l
+    Err(e) =>
+      let _ = net::close_listener(nfs_listener)
+      return Err(e)
+  let _ = fs::write_atomic(graft_pid_file(repo.root), text(cli::pid()) + "\n")
+
+  let stop_flag = spawn stop_watcher()
+  let vfs = spawn vfs_actor(eng, 0, stop_flag)
+  // Watch main workdir so human edits get pinned for active checkouts
+  let watcher_res = fs_watch::start_into(repo.root, |e| FsWatchEv(e), vfs)
+  let _ = spawn nfs_accept_actor(nfs_listener, vfs, stop_flag)
+  let _ = spawn ctl_accept_actor(ctl_listener, vfs, stop_flag)
+
+  wait_for_shutdown(stop_flag)
+
+  match watcher_res
+    Ok(w) => fs_watch::close(w)
+    Err(_) => ()
+  let _ = net::close_listener(nfs_listener)
+  let _ = net::close_listener(ctl_listener)
+  let _ = call(vfs, |r| ShutdownNow(r), 10s)
+  let _ = fs::remove(nfs_sock)
+  let _ = fs::remove(ctl_sock)
+  let _ = fs::remove(graft_pid_file(repo.root))
+  Ok(())

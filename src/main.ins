@@ -1,5 +1,308 @@
+import std::cli
+import std::fs
+import std::json
+import std::process
+import std::text
+
 fn version() -> String
   "graft 0.1.0"
 
+fn print_usage() -> Unit
+  print("graft - Git overlay filesystem in Instar")
+  print("")
+  print("Usage:")
+  print("  graft co <name> [--repo <dir>] [--mount <dir>]")
+  print("  graft status <name> [--repo <dir>]")
+  print("  graft ls [--repo <dir>]")
+  print("  graft commit <name> -m <message> [--repo <dir>]")
+  print("  graft unmount <name> [--repo <dir>] [--drop]")
+  print("  graft daemon [--repo <dir>]")
+  print("  graft stop [--repo <dir>]")
+  print("  graft version")
+
+fn find_flag(argv: List<String>, flag: String) -> Option<String>
+  var out: Option<String> = None
+  argv.len().times |i|
+    if List::at(argv, i) == flag and i + 1 < argv.len()
+      out = Some(List::at(argv, i + 1))
+  out
+
+fn has_flag(argv: List<String>, flag: String) -> Bool
+  argv.any { it == flag }
+
+fn json_array_field(v: Json, key: String) -> Option<List<Json>>
+  match json::get(v, key)
+    Some(Array(xs)) => Some(xs)
+    _ => None
+
+fn daemon_is_alive(repo_root: String) -> Bool
+  let ping = Object({ "cmd": Text("ping") })
+  match ctl_request(repo_root, ping, 300)
+    Ok(j) => json::bool(j, "ok") == Some(true)
+    Err(_) => false
+
+fn wait_daemon_ready(repo_root: String, attempts: Int) -> Bool
+  if attempts <= 0 { return false }
+  if daemon_is_alive(repo_root) { return true }
+  sleep(50ms)
+  wait_daemon_ready(repo_root, attempts - 1)
+
+fn ensure_daemon(exe: String, repo_root: String) -> Result<Unit, String>
+  if daemon_is_alive(repo_root) { return Ok(()) }
+  let run_dir = graft_run_dir(repo_root)
+  ensure_dir_0700(run_dir)?
+  let log_path = run_dir + "/daemon.log"
+  let sh_cmd = "nohup \"$1\" daemon --repo \"$2\" >\"$3\" 2>&1 </dev/null &"
+  let r = process::run("/bin/sh", ["-c", sh_cmd, "graft-launch", exe, repo_root, log_path], "/")?
+  if r.code != 0
+    return Err("failed to launch graft daemon: " + text::trim(r.stderr))
+  if not wait_daemon_ready(repo_root, 100)
+    let log_txt = match fs::read_file(log_path)
+      Ok(s) => text::trim(s)
+      Err(_) => ""
+    return Err("graft daemon did not become ready: " + log_txt)
+  Ok(())
+
+fn cmd_co(exe: String, argv: List<String>) -> Result<Unit, String>
+  let name = match argv.get(2)
+    Some(s) => s
+    None => return Err("usage: graft co <name> [--repo <dir>] [--mount <dir>]")
+  let repo_arg = match find_flag(argv, "--repo")
+    Some(d) => d
+    None => os::cwd()
+  let repo = git_discover_repo(repo_arg)?
+  let mount_arg = match find_flag(argv, "--mount")
+    Some(m) => m
+    None => graft_default_mount_dir(repo.root, name)
+  ensure_daemon(exe, repo.root)?
+  let req = Object({
+    "cmd": Text("co"),
+    "name": Text(name),
+    "mount": Text(mount_arg),
+  })
+  let resp = ctl_request(repo.root, req, 15000)?
+  if json::bool(resp, "ok") != Some(true)
+    let em = match json::string(resp, "error")
+      Some(s) => s
+      None => "co failed"
+    return Err(em)
+  let mount_dir = match json::string(resp, "mount")
+    Some(s) => s
+    None => mount_arg
+  let nfs_sock = graft_nfs_sock(repo.root)
+  mount_checkout_nfs(nfs_sock, name, mount_dir)?
+  print(mount_dir)
+  Ok(())
+
+fn cmd_ls(exe: String, argv: List<String>) -> Result<Unit, String>
+  let repo_arg = match find_flag(argv, "--repo")
+    Some(d) => d
+    None => os::cwd()
+  let repo = git_discover_repo(repo_arg)?
+  if daemon_is_alive(repo.root)
+    let resp = ctl_request(repo.root, Object({ "cmd": Text("ls") }), 5000)?
+    if json::bool(resp, "ok") != Some(true)
+      return Err("ls failed")
+    match json_array_field(resp, "checkouts")
+      Some(items) =>
+        items.each |it|
+          let n = match json::string(it, "name")
+            Some(s) => s
+            None => "?"
+          let oid = match json::string(it, "base_oid")
+            Some(s) => s
+            None => "?"
+          let m = match json::string(it, "mount")
+            Some(s) => s
+            None => "?"
+          print("{n}\t{oid}\t{m}")
+      None => ()
+    Ok(())
+  else
+    let _ = exe
+    let db = store_open(repo.git_dir)?
+    let recs = store_list_checkouts(db)?
+    let _ = sql::close(db)
+    recs.each |r|
+      print("{r.name}\t{r.base_oid}\t{r.mount_dir}")
+    Ok(())
+
+fn cmd_status(exe: String, argv: List<String>) -> Result<Unit, String>
+  let name = match argv.get(2)
+    Some(s) => s
+    None => return Err("usage: graft status <name> [--repo <dir>]")
+  let repo_arg = match find_flag(argv, "--repo")
+    Some(d) => d
+    None => os::cwd()
+  let repo = git_discover_repo(repo_arg)?
+  ensure_daemon(exe, repo.root)?
+  let req = Object({
+    "cmd": Text("status"),
+    "name": Text(name),
+  })
+  let resp = ctl_request(repo.root, req, 15000)?
+  if json::bool(resp, "ok") != Some(true)
+    let em = match json::string(resp, "error")
+      Some(s) => s
+      None => "status failed"
+    return Err(em)
+  let base_oid = match json::string(resp, "base_oid")
+    Some(s) => s
+    None => ""
+  print("checkout: {name} (base {base_oid})")
+  match json_array_field(resp, "added")
+    Some(xs) => xs.each |x|
+      match x
+        Text(p) => print("A {p}")
+        _ => ()
+    None => ()
+  match json_array_field(resp, "modified")
+    Some(xs) => xs.each |x|
+      match x
+        Text(p) => print("M {p}")
+        _ => ()
+    None => ()
+  match json_array_field(resp, "deleted")
+    Some(xs) => xs.each |x|
+      match x
+        Text(p) => print("D {p}")
+        _ => ()
+    None => ()
+  Ok(())
+
+fn cmd_commit(exe: String, argv: List<String>) -> Result<Unit, String>
+  let name = match argv.get(2)
+    Some(s) => s
+    None => return Err("usage: graft commit <name> -m <message> [--repo <dir>]")
+  let msg = match find_flag(argv, "-m")
+    Some(s) => s
+    None => return Err("commit requires -m <message>")
+  let repo_arg = match find_flag(argv, "--repo")
+    Some(d) => d
+    None => os::cwd()
+  let repo = git_discover_repo(repo_arg)?
+  ensure_daemon(exe, repo.root)?
+  let req = Object({
+    "cmd": Text("commit"),
+    "name": Text(name),
+    "message": Text(msg),
+  })
+  let resp = ctl_request(repo.root, req, 60000)?
+  if json::bool(resp, "ok") != Some(true)
+    let em = match json::string(resp, "error")
+      Some(s) => s
+      None => "commit failed"
+    return Err(em)
+  let st = match json::string(resp, "status")
+    Some(s) => s
+    None => "unknown"
+  match st
+    "landed" =>
+      let oid = match json::string(resp, "commit")
+        Some(s) => s
+        None => ""
+      print("landed {oid}")
+      Ok(())
+    "nothing" =>
+      print("nothing to commit")
+      Ok(())
+    "conflict" =>
+      let cref = match json::string(resp, "ref")
+        Some(s) => s
+        None => ""
+      let detail = match json::string(resp, "detail")
+        Some(s) => s
+        None => ""
+      Err("conflict (saved at {cref}): {detail}")
+    "blocked" =>
+      let cref = match json::string(resp, "ref")
+        Some(s) => s
+        None => ""
+      let detail = match json::string(resp, "detail")
+        Some(s) => s
+        None => ""
+      Err("main checkout refused fast-forward (saved at {cref}): {detail}")
+    _ => Err("unexpected commit status: {st}")
+
+fn cmd_unmount(argv: List<String>) -> Result<Unit, String>
+  let name = match argv.get(2)
+    Some(s) => s
+    None => return Err("usage: graft unmount <name> [--repo <dir>] [--drop]")
+  let repo_arg = match find_flag(argv, "--repo")
+    Some(d) => d
+    None => os::cwd()
+  let repo = git_discover_repo(repo_arg)?
+  let db = store_open(repo.git_dir)?
+  let rec_opt = store_get_checkout(db, name)?
+  let _ = sql::close(db)
+  let mount_dir = match rec_opt
+    Some(r) => r.mount_dir
+    None => graft_default_mount_dir(repo.root, name)
+  let _ = unmount_checkout_nfs(mount_dir)
+  if has_flag(argv, "--drop")
+    if daemon_is_alive(repo.root)
+      let req = Object({
+        "cmd": Text("drop"),
+        "name": Text(name),
+      })
+      let _ = ctl_request(repo.root, req, 10000)?
+    else
+      let db2 = store_open(repo.git_dir)?
+      store_delete_checkout(db2, name)?
+      let _ = sql::close(db2)
+      let _ = fs::remove_all(graft_co_dir(repo.git_dir, name))
+  print("unmounted {name}")
+  Ok(())
+
+fn cmd_stop(argv: List<String>) -> Result<Unit, String>
+  let repo_arg = match find_flag(argv, "--repo")
+    Some(d) => d
+    None => os::cwd()
+  let repo = git_discover_repo(repo_arg)?
+  if not daemon_is_alive(repo.root)
+    print("daemon not running")
+    return Ok(())
+  let _ = ctl_request(repo.root, Object({ "cmd": Text("stop") }), 10000)?
+  print("stopped")
+  Ok(())
+
 fn main() -> Unit
-  print(version())
+  let argv = args()
+  let exe = match argv.get(0)
+    Some(s) => s
+    None => "graft"
+  let sub = match argv.get(1)
+    Some(s) => s
+    None =>
+      print_usage()
+      return ()
+  let res = match sub
+    "version" =>
+      print(version())
+      Ok(())
+    "--version" =>
+      print(version())
+      Ok(())
+    "help" =>
+      print_usage()
+      Ok(())
+    "--help" =>
+      print_usage()
+      Ok(())
+    "daemon" =>
+      let repo_arg = match find_flag(argv, "--repo")
+        Some(d) => d
+        None => os::cwd()
+      run_daemon(repo_arg)
+    "co" => cmd_co(exe, argv)
+    "ls" => cmd_ls(exe, argv)
+    "status" => cmd_status(exe, argv)
+    "commit" => cmd_commit(exe, argv)
+    "unmount" => cmd_unmount(argv)
+    "stop" => cmd_stop(argv)
+    _ => Err("unknown command: {sub}")
+  match res
+    Ok(_) => ()
+    Err(e) =>
+      eprint("graft: {e}")
+      cli::exit(1)

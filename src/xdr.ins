@@ -1,0 +1,202 @@
+import std::bytes
+import std::net
+
+struct XdrCursor
+  data: Bytes
+  off: Int
+
+struct XdrInt
+  val: Int
+  next: XdrCursor
+
+struct XdrBool
+  val: Bool
+  next: XdrCursor
+
+struct XdrBytes
+  val: Bytes
+  next: XdrCursor
+
+struct XdrString
+  val: String
+  next: XdrCursor
+
+struct RpcCall
+  xid: Int
+  prog: Int
+  vers: Int
+  proc: Int
+  uid: Int
+  gid: Int
+  body: XdrCursor
+
+fn rpc_max_record_bytes() -> Int
+  1_048_576
+
+fn xdr_pad4(n: Int) -> Int
+  let rem = n & 3
+  if rem == 0 { n } else { n + (4 - rem) }
+
+fn xdr_cursor(data: Bytes) -> XdrCursor
+  XdrCursor { data: data, off: 0 }
+
+fn xdr_remaining(cur: XdrCursor) -> Int
+  cur.data.len() - cur.off
+
+fn xdr_read_u32(cur: XdrCursor) -> Result<XdrInt, String>
+  match bytes::read_u32_be(cur.data, cur.off)
+    Some(v) => Ok(XdrInt { val: v, next: XdrCursor { data: cur.data, off: cur.off + 4 } })
+    None => Err("xdr truncated u32")
+
+fn xdr_read_u64(cur: XdrCursor) -> Result<XdrInt, String>
+  match bytes::read_u64_be(cur.data, cur.off)
+    Some(v) => Ok(XdrInt { val: v, next: XdrCursor { data: cur.data, off: cur.off + 8 } })
+    None => Err("xdr truncated u64")
+
+fn xdr_read_bool(cur: XdrCursor) -> Result<XdrBool, String>
+  let r = xdr_read_u32(cur)?
+  if r.val == 0
+    Ok(XdrBool { val: false, next: r.next })
+  else if r.val == 1
+    Ok(XdrBool { val: true, next: r.next })
+  else
+    Err("xdr invalid bool")
+
+fn xdr_read_fixed(cur: XdrCursor, n: Int) -> Result<XdrBytes, String>
+  if n < 0 { return Err("xdr negative fixed length") }
+  let padded = xdr_pad4(n)
+  if cur.off + padded > cur.data.len() { return Err("xdr truncated fixed opaque") }
+  match cur.data.slice(cur.off, n)
+    Some(raw) => Ok(XdrBytes { val: raw, next: XdrCursor { data: cur.data, off: cur.off + padded } })
+    None => Err("xdr slice out of range")
+
+fn xdr_read_opaque(cur: XdrCursor, max_len: Int) -> Result<XdrBytes, String>
+  let r = xdr_read_u32(cur)?
+  if r.val < 0 or r.val > max_len { return Err("xdr opaque exceeds max length") }
+  xdr_read_fixed(r.next, r.val)
+
+fn xdr_read_string(cur: XdrCursor, max_len: Int) -> Result<XdrString, String>
+  let r = xdr_read_opaque(cur, max_len)?
+  match utf8(r.val)
+    Some(s) => Ok(XdrString { val: s, next: r.next })
+    None => Err("xdr string is not valid UTF-8")
+
+fn xdr_parse_auth_sys(body: Bytes) -> List<Int>
+  let c0 = xdr_cursor(body)
+  match xdr_read_u32(c0)
+    Err(_) => [0, 0]
+    Ok(stamp) =>
+      match xdr_read_opaque(stamp.next, 256)
+        Err(_) => [0, 0]
+        Ok(mach) =>
+          match xdr_read_u32(mach.next)
+            Err(_) => [0, 0]
+            Ok(uid) =>
+              match xdr_read_u32(uid.next)
+                Err(_) => [uid.val, 0]
+                Ok(gid) => [uid.val, gid.val]
+
+fn rpc_parse_call(msg: Bytes) -> Result<RpcCall, String>
+  if msg.len() > rpc_max_record_bytes()
+    return Err("rpc message exceeds 1 MiB limit")
+  let c0 = xdr_cursor(msg)
+  let xid = xdr_read_u32(c0)?
+  let mtype = xdr_read_u32(xid.next)?
+  if mtype.val != 0 { return Err("rpc message is not CALL") }
+  let rpcvers = xdr_read_u32(mtype.next)?
+  if rpcvers.val != 2 { return Err("unsupported rpc version") }
+  let prog = xdr_read_u32(rpcvers.next)?
+  let vers = xdr_read_u32(prog.next)?
+  let proc = xdr_read_u32(vers.next)?
+  let cred_flavor = xdr_read_u32(proc.next)?
+  let cred_body = xdr_read_opaque(cred_flavor.next, 400)?
+  let verf_flavor = xdr_read_u32(cred_body.next)?
+  let verf_body = xdr_read_opaque(verf_flavor.next, 400)?
+  let ids = if cred_flavor.val == 1 { xdr_parse_auth_sys(cred_body.val) } else { [0, 0] }
+  let uid = match ids.get(0)
+    Some(v) => v
+    None => 0
+  let gid = match ids.get(1)
+    Some(v) => v
+    None => 0
+  Ok(RpcCall {
+    xid: xid.val,
+    prog: prog.val,
+    vers: vers.val,
+    proc: proc.val,
+    uid: uid,
+    gid: gid,
+    body: verf_body.next,
+  })
+
+fn rpc_frame_reply(payload: Bytes) -> Bytes
+  let hdr = bytes::u32_be(0x8000_0000 | payload.len())
+  bytes::concat(hdr, payload)
+
+fn rpc_reply_ok(xid: Int, body: Bytes) -> Bytes
+  let b = bytes::builder()
+  bytes::push_u32_be(b, xid)
+  bytes::push_u32_be(b, 1) // REPLY
+  bytes::push_u32_be(b, 0) // MSG_ACCEPTED
+  bytes::push_u32_be(b, 0) // AUTH_NONE verf flavor
+  bytes::push_u32_be(b, 0) // verf len 0
+  bytes::push_u32_be(b, 0) // SUCCESS
+  bytes::push(b, body)
+  rpc_frame_reply(bytes::finish(b))
+
+fn rpc_reply_err(xid: Int, accept_stat: Int) -> Bytes
+  let b = bytes::builder()
+  bytes::push_u32_be(b, xid)
+  bytes::push_u32_be(b, 1) // REPLY
+  bytes::push_u32_be(b, 0) // MSG_ACCEPTED
+  bytes::push_u32_be(b, 0) // AUTH_NONE
+  bytes::push_u32_be(b, 0)
+  bytes::push_u32_be(b, accept_stat)
+  rpc_frame_reply(bytes::finish(b))
+
+fn rpc_reply_prog_mismatch(xid: Int, low: Int, high: Int) -> Bytes
+  let b = bytes::builder()
+  bytes::push_u32_be(b, xid)
+  bytes::push_u32_be(b, 1)
+  bytes::push_u32_be(b, 0)
+  bytes::push_u32_be(b, 0)
+  bytes::push_u32_be(b, 0)
+  bytes::push_u32_be(b, 2) // PROG_MISMATCH
+  bytes::push_u32_be(b, low)
+  bytes::push_u32_be(b, high)
+  rpc_frame_reply(bytes::finish(b))
+
+fn rpc_read_fragments(
+  conn: TcpConn,
+  timeout_ms: Int,
+  b: BytesBuilder,
+  total: Int,
+  frags: Int,
+) -> Result<Option<Bytes>, String>
+  if frags >= 64
+    return Err("rpc record has too many fragments")
+  let hdr_opt = net::read_exact(conn, 4, timeout_ms)?
+  match hdr_opt
+    None =>
+      if frags == 0 { Ok(None) } else { Err("rpc truncated fragment header") }
+    Some(hdr) =>
+      let raw = match bytes::read_u32_be(hdr, 0)
+        Some(v) => v
+        None => return Err("rpc invalid fragment header")
+      let is_last = (raw & 0x8000_0000) != 0
+      let flen = raw & 0x7FFF_FFFF
+      let next_total = total + flen
+      if next_total > rpc_max_record_bytes()
+        return Err("rpc record exceeds 1 MiB limit")
+      if flen > 0
+        let chunk_opt = net::read_exact(conn, flen, timeout_ms)?
+        match chunk_opt
+          Some(chunk) => bytes::push(b, chunk)
+          None => return Err("rpc unexpected eof inside fragment")
+      if is_last
+        Ok(Some(bytes::finish(b)))
+      else
+        rpc_read_fragments(conn, timeout_ms, b, next_total, frags + 1)
+
+fn rpc_read_record(conn: TcpConn, timeout_ms: Int) -> Result<Option<Bytes>, String>
+  rpc_read_fragments(conn, timeout_ms, bytes::builder(), 0, 0)

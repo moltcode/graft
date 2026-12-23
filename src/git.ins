@@ -1,0 +1,460 @@
+import std::bytes
+import std::crypto
+import std::fs
+import std::map
+import std::process
+import std::text
+
+struct RepoInfo
+  root: String
+  git_dir: String
+  case_insensitive: Bool
+
+struct BaseEntry
+  mode: Int
+  oid: String
+  size: Int
+  is_symlink: Bool
+
+struct BaseTree
+  oid: String
+  files: Map<String, BaseEntry>
+  dirs: Map<String, List<String>>
+
+struct StatusSnapshot
+  dirty: List<String>
+  ignored: List<String>
+
+struct DeltaSet
+  added: List<String>
+  modified: List<String>
+  deleted: List<String>
+  all_paths: List<String>
+
+type LandOutcome
+  Landed(String)
+  LandNothing
+  LandConflict(String, String)
+  LandBlocked(String, String)
+
+fn git_run_bytes(
+  repo: String,
+  args: List<String>,
+  env: Map<String, String>,
+  stdin: Bytes,
+) -> Result<CmdBytesOut, String>
+  process::run_bytes("git", args, repo, env, stdin)
+
+fn git_run(repo: String, args: List<String>) -> Result<String, String>
+  let r = process::run("git", args, repo)?
+  if r.code != 0
+    let msg = text::trim(r.stderr)
+    return Err(if msg == "" { "git exited with code {r.code}" } else { msg })
+  Ok(text::trim(r.stdout))
+
+fn git_discover_repo(dir: String) -> Result<RepoInfo, String>
+  let root = git_run(dir, ["rev-parse", "--show-toplevel"])?
+  let git_dir = git_run(root, ["rev-parse", "--absolute-git-dir"])?
+  let ci = fs::is_case_insensitive(root)
+  Ok(RepoInfo { root: root, git_dir: git_dir, case_insensitive: ci })
+
+fn git_head_oid(repo: String) -> Result<String, String>
+  git_run(repo, ["rev-parse", "HEAD"])
+
+fn git_current_branch(repo: String) -> Result<String, String>
+  git_run(repo, ["symbolic-ref", "-q", "HEAD"])
+
+fn split_nul_bytes_loop(data: Bytes, pos: Int, acc: List<Bytes>) -> List<Bytes>
+  if pos >= data.len() { return acc }
+  let idx = bytes::index_of_byte(data, 0, pos)
+  if idx < 0
+    match data.slice(pos, data.len() - pos)
+      Some(part) => if part.len() > 0 { acc.push(part) } else { acc }
+      None => acc
+  else
+    let next_acc = match data.slice(pos, idx - pos)
+      Some(part) => acc.push(part)
+      None => acc
+    split_nul_bytes_loop(data, idx + 1, next_acc)
+
+fn split_nul_strings(data: Bytes) -> List<String>
+  let chunks = split_nul_bytes_loop(data, 0, [])
+  chunks.map { match utf8(it) { Some(s) => s, None => "" } }.keep { it != "" }
+
+fn parse_octal_mode(s: String) -> Int
+  if s == "100755" { return 0o100755 }
+  if s == "120000" { return 0o120777 }
+  if s == "160000" { return 0o040755 }
+  0o100644
+
+fn add_dir_ancestors(
+  rel: String,
+  dirs: Map<String, List<String>>,
+  seen: Map<String, Bool>,
+) -> Map<String, List<String>>
+  var dmap = dirs
+  var smap = seen
+  var cur = rel
+  // Walk up to 64 levels max
+  64.times
+    if cur != ""
+      let parent = rel_parent(cur)
+      let child = rel_base(cur)
+      let key = parent + "\n" + child
+      if not smap.contains(key)
+        smap = smap.insert(key, true)
+        let prev = match dmap.get(parent)
+          Some(xs) => xs
+          None => []
+        dmap = dmap.insert(parent, prev.push(child))
+      cur = parent
+  dmap
+
+fn git_ls_tree(repo: String, oid: String) -> Result<BaseTree, String>
+  let empty_env: Map<String, String> = {}
+  let res = git_run_bytes(repo, ["ls-tree", "-r", "-l", "-z", oid], empty_env, bytes::empty())?
+  if res.code != 0
+    return Err("git ls-tree failed: " + text::trim(res.stderr))
+  let entries = split_nul_strings(res.stdout)
+  var files: Map<String, BaseEntry> = {}
+  var dirs: Map<String, List<String>> = { "": [] }
+  var seen: Map<String, Bool> = {}
+  entries.each |line|
+    let parts = text::split(line, "\t")
+    if parts.len() >= 2
+      let meta = text::words(List::at(parts, 0))
+      let rel = List::at(parts, 1)
+      if meta.len() >= 4 and is_valid_rel_path(rel) and rel != ""
+        let mode_str = List::at(meta, 0)
+        let kind_str = List::at(meta, 1)
+        let blob_oid = List::at(meta, 2)
+        let size_str = List::at(meta, 3)
+        if kind_str == "blob"
+          let sz = match text::parse_int(size_str)
+            Some(v) => v
+            None => 0
+          let entry = BaseEntry {
+            mode: parse_octal_mode(mode_str),
+            oid: blob_oid,
+            size: sz,
+            is_symlink: mode_str == "120000",
+          }
+          files = files.insert(rel, entry)
+          // Register directory chain in dirs
+          var cur = rel
+          64.times
+            if cur != ""
+              let parent = rel_parent(cur)
+              let child = rel_base(cur)
+              let key = parent + "\n" + child
+              if not seen.contains(key)
+                seen = seen.insert(key, true)
+                let prev = match dirs.get(parent)
+                  Some(xs) => xs
+                  None => []
+                dirs = dirs.insert(parent, prev.push(child))
+              cur = parent
+  Ok(BaseTree { oid: oid, files: files, dirs: dirs })
+
+fn strip_trailing_slash(s: String) -> String
+  if ends_with(s, "/")
+    match bytes::take(bytes(s), s.len() - 1)
+      Some(b) => match utf8(b)
+        Some(t) => t
+        None => s
+      None => s
+  else
+    s
+
+fn parse_status_entries(
+  items: List<String>,
+  idx: Int,
+  dirty: List<String>,
+  ignored: List<String>,
+) -> StatusSnapshot
+  if idx >= items.len()
+    return StatusSnapshot { dirty: dirty, ignored: ignored }
+  let rec = List::at(items, idx)
+  if rec.len() < 4
+    return parse_status_entries(items, idx + 1, dirty, ignored)
+  let raw = bytes(rec)
+  let code = match raw.slice(0, 2)
+    Some(b) => match utf8(b)
+      Some(s) => s
+      None => ""
+    None => ""
+  let path_str = match raw.slice(3, rec.len() - 3)
+    Some(b) => match utf8(b)
+      Some(s) => strip_trailing_slash(s)
+      None => ""
+    None => ""
+  if code == "!!"
+    let next_ign = if path_str != "" { ignored.push(path_str) } else { ignored }
+    parse_status_entries(items, idx + 1, dirty, next_ign)
+  else if code == "??"
+    // Untracked non-ignored files belong to the human and stay hidden.
+    parse_status_entries(items, idx + 1, dirty, ignored)
+  else
+    let next_dirty = if path_str != "" { dirty.push(path_str) } else { dirty }
+    // Renames/copies emit an extra NUL-terminated source path entry.
+    let is_rc = starts_with(code, "R") or starts_with(code, "C") or ends_with(code, "R") or ends_with(code, "C")
+    let step = if is_rc { 2 } else { 1 }
+    let next_dirty2 = if is_rc and idx + 1 < items.len()
+      let orig = List::at(items, idx + 1)
+      if orig != "" { next_dirty.push(orig) } else { next_dirty }
+    else
+      next_dirty
+    parse_status_entries(items, idx + step, next_dirty2, ignored)
+
+fn git_status_snapshot(repo: String) -> Result<StatusSnapshot, String>
+  let empty_env: Map<String, String> = {}
+  let res = git_run_bytes(
+    repo,
+    ["status", "--porcelain=v1", "-z", "--ignored=matching"],
+    empty_env,
+    bytes::empty(),
+  )?
+  if res.code != 0
+    return Err("git status failed: " + text::trim(res.stderr))
+  let items = split_nul_strings(res.stdout)
+  Ok(parse_status_entries(items, 0, [], []))
+
+fn git_materialize_blob(repo: String, git_dir: String, oid: String) -> Result<String, String>
+  let target = graft_blobs_dir(git_dir) + "/" + oid
+  if fs::exists(target)
+    return Ok(target)
+  let empty_env: Map<String, String> = {}
+  let res = git_run_bytes(repo, ["cat-file", "blob", oid], empty_env, bytes::empty())?
+  if res.code != 0
+    return Err("git cat-file blob {oid} failed: " + text::trim(res.stderr))
+  fs::write_atomic_bytes(target, res.stdout)?
+  Ok(target)
+
+fn git_hash_file(repo: String, path: String) -> Result<String, String>
+  git_run(repo, ["hash-object", "--", path])
+
+fn git_hash_bytes(repo: String, data: Bytes) -> Result<String, String>
+  let empty_env: Map<String, String> = {}
+  let res = git_run_bytes(repo, ["hash-object", "--stdin"], empty_env, data)?
+  if res.code != 0
+    return Err("git hash-object --stdin failed: " + text::trim(res.stderr))
+  match utf8(res.stdout)
+    Some(s) => Ok(text::trim(s))
+    None => Err("invalid hash-object output")
+
+fn git_write_blob_file(repo: String, path: String) -> Result<String, String>
+  git_run(repo, ["hash-object", "-w", "--", path])
+
+fn git_write_blob_bytes(repo: String, data: Bytes) -> Result<String, String>
+  let empty_env: Map<String, String> = {}
+  let res = git_run_bytes(repo, ["hash-object", "-w", "--stdin"], empty_env, data)?
+  if res.code != 0
+    return Err("git hash-object -w --stdin failed: " + text::trim(res.stderr))
+  match utf8(res.stdout)
+    Some(s) => Ok(text::trim(s))
+    None => Err("invalid hash-object output")
+
+fn git_check_ignore(repo: String, rel_paths: List<String>) -> Result<Map<String, Bool>, String>
+  var ignored: Map<String, Bool> = {}
+  if rel_paths.len() == 0 { return Ok(ignored) }
+  let b = bytes::builder()
+  rel_paths.each |p|
+    bytes::push(b, bytes(p))
+    bytes::push_u8(b, 0)
+  let empty_env: Map<String, String> = {}
+  let res = git_run_bytes(repo, ["check-ignore", "--stdin", "-z"], empty_env, bytes::finish(b))?
+  if res.code > 1
+    return Err("git check-ignore failed: " + text::trim(res.stderr))
+  if res.code == 0
+    let hits = split_nul_strings(res.stdout)
+    hits.each |p|
+      ignored = ignored.insert(p, true)
+  Ok(ignored)
+
+fn walk_upper_files(upper_root: String, rel_dir: String, depth: Int) -> Result<List<String>, String>
+  if depth > 64 { return Err("upper directory nesting exceeds 64") }
+  let abs_dir = if rel_dir == "" { upper_root } else { upper_root + "/" + rel_dir }
+  if not fs::exists(abs_dir) { return Ok([]) }
+  let names = fs::list_dir(abs_dir)?
+  var out: List<String> = []
+  names.each |name|
+    if is_valid_name(name) and not is_side_name(name)
+      let child_rel = rel_join(rel_dir, name)
+      let child_abs = abs_dir + "/" + name
+      match fs::lstat(child_abs)
+        Ok(st) =>
+          if st.kind == "dir"
+            match walk_upper_files(upper_root, child_rel, depth + 1)
+              Ok(sub) =>
+                sub.each |p|
+                  out = out.push(p)
+              Err(_) => ()
+          else if st.kind == "file" or st.kind == "symlink"
+            out = out.push(child_rel)
+        Err(_) => ()
+  Ok(out)
+
+fn git_collect_delta(
+  repo: String,
+  git_dir: String,
+  co: String,
+  base_tree: BaseTree,
+  whiteouts: List<String>,
+) -> Result<DeltaSet, String>
+  let upper_root = graft_upper_dir(git_dir, co)
+  let raw_upper = walk_upper_files(upper_root, "", 0)?
+  let ignored = git_check_ignore(repo, raw_upper)?
+  var added: List<String> = []
+  var modified: List<String> = []
+  var upper_set: Map<String, Bool> = {}
+  var err_msg = ""
+  raw_upper.each |rel|
+    if err_msg == "" and not ignored.contains(rel)
+      upper_set = upper_set.insert(rel, true)
+      let abs_p = upper_root + "/" + rel
+      match fs::lstat(abs_p)
+        Err(e) => { err_msg = e }
+        Ok(st) =>
+          match base_tree.files.get(rel)
+            None => { added = added.push(rel) }
+            Some(be) =>
+              // Check whether content + mode actually differ from base_tree
+              let same_kind = (st.kind == "symlink") == be.is_symlink
+              let is_exec = (st.mode & 0o111) != 0
+              let base_exec = (be.mode & 0o111) != 0
+              let same_mode = be.is_symlink or (is_exec == base_exec)
+              let h_res = if st.kind == "symlink"
+                match fs::readlink(abs_p)
+                  Ok(t) => git_hash_bytes(repo, bytes(t))
+                  Err(e) => Err(e)
+              else
+                git_hash_file(repo, abs_p)
+              match h_res
+                Err(e) => { err_msg = e }
+                Ok(h) =>
+                  if not (same_kind and same_mode and h == be.oid)
+                    modified = modified.push(rel)
+  if err_msg != "" { return Err(err_msg) }
+  var deleted: List<String> = []
+  whiteouts.each |w|
+    if base_tree.files.contains(w) and not upper_set.contains(w)
+      deleted = deleted.push(w)
+  let all = added + modified + deleted
+  Ok(DeltaSet { added: added, modified: modified, deleted: deleted, all_paths: all })
+
+fn first_line_trimmed(s: String) -> String
+  let ls = text::lines(s)
+  match ls.get(0)
+    Some(l) => text::trim(l)
+    None => text::trim(s)
+
+fn git_land_commit(
+  repo: String,
+  git_dir: String,
+  co: String,
+  base_oid: String,
+  delta: DeltaSet,
+  msg: String,
+) -> Result<LandOutcome, String>
+  if delta.all_paths.len() == 0
+    return Ok(LandNothing)
+  // Guard: refuse any invalid or .git path in any letter case
+  let bad = delta.all_paths.find { not is_valid_rel_path(it) }
+  match bad
+    Some(p) => return Err("refusing invalid or reserved path: {p}")
+    None => ()
+  // Verify main checkout is on a branch (not detached)
+  let _ = git_current_branch(repo)?
+  let rnd = crypto::random_bytes(8)?
+  let tmp_idx = graft_state_dir(git_dir) + "/idx-" + crypto::hex(rnd)
+  let idx_env: Map<String, String> = { "GIT_INDEX_FILE": tmp_idx }
+  let empty_env: Map<String, String> = {}
+
+  // Step 1: Build private index from base_oid
+  let rt = git_run_bytes(repo, ["read-tree", base_oid], idx_env, bytes::empty())?
+  if rt.code != 0
+    let _ = fs::remove(tmp_idx)
+    return Err("git read-tree failed: " + text::trim(rt.stderr))
+
+  let upper_root = graft_upper_dir(git_dir, co)
+  let writes = delta.added + delta.modified
+  var step_err = ""
+  writes.each |rel|
+    if step_err == ""
+      let abs_p = upper_root + "/" + rel
+      match fs::lstat(abs_p)
+        Err(e) => { step_err = e }
+        Ok(st) =>
+          let mode_and_blob = if st.kind == "symlink"
+            match fs::readlink(abs_p)
+              Err(e) => Err(e)
+              Ok(target) => match git_write_blob_bytes(repo, bytes(target))
+                Ok(oid) => Ok(["120000", oid])
+                Err(e) => Err(e)
+          else
+            let m = if (st.mode & 0o111) != 0 { "100755" } else { "100644" }
+            match git_write_blob_file(repo, abs_p)
+              Ok(oid) => Ok([m, oid])
+              Err(e) => Err(e)
+          match mode_and_blob
+            Err(e) => { step_err = e }
+            Ok(pair) =>
+              let info = List::at(pair, 0) + "," + List::at(pair, 1) + "," + rel
+              match git_run_bytes(repo, ["update-index", "--add", "--cacheinfo", info], idx_env, bytes::empty())
+                Err(e) => { step_err = e }
+                Ok(u) => if u.code != 0 { step_err = "git update-index failed: " + text::trim(u.stderr) }
+
+  if step_err == ""
+    delta.deleted.each |rel|
+      if step_err == ""
+        match git_run_bytes(repo, ["update-index", "--force-remove", "--", rel], idx_env, bytes::empty())
+          Err(e) => { step_err = e }
+          Ok(u) => if u.code != 0 { step_err = "git update-index remove failed: " + text::trim(u.stderr) }
+
+  if step_err != ""
+    let _ = fs::remove(tmp_idx)
+    return Err(step_err)
+
+  let wt = git_run_bytes(repo, ["write-tree"], idx_env, bytes::empty())?
+  let _ = fs::remove(tmp_idx)
+  if wt.code != 0
+    return Err("git write-tree failed: " + text::trim(wt.stderr))
+  let tree_oid = match utf8(wt.stdout)
+    Some(s) => text::trim(s)
+    None => return Err("invalid write-tree output")
+
+  let ct = git_run_bytes(repo, ["commit-tree", tree_oid, "-p", base_oid, "-m", msg], empty_env, bytes::empty())?
+  if ct.code != 0
+    return Err("git commit-tree failed: " + text::trim(ct.stderr))
+  let commit_oid = match utf8(ct.stdout)
+    Some(s) => text::trim(s)
+    None => return Err("invalid commit-tree output")
+
+  // Step 2: Merge in memory if HEAD moved since base_oid
+  let head_oid = git_head_oid(repo)?
+  let target_oid = if head_oid == base_oid
+    commit_oid
+  else
+    let mt = git_run_bytes(repo, ["merge-tree", "--write-tree", head_oid, commit_oid], empty_env, bytes::empty())?
+    if mt.code != 0
+      let _ = git_run_bytes(repo, ["update-ref", "refs/graft/conflicts/" + co, commit_oid], empty_env, bytes::empty())
+      let detail = match utf8(mt.stdout)
+        Some(s) => text::trim(s)
+        None => text::trim(mt.stderr)
+      return Ok(LandConflict(commit_oid, detail))
+    let merged_tree = match utf8(mt.stdout)
+      Some(s) => first_line_trimmed(s)
+      None => return Err("invalid merge-tree output")
+    let ct2 = git_run_bytes(repo, ["commit-tree", merged_tree, "-p", head_oid, "-m", msg], empty_env, bytes::empty())?
+    if ct2.code != 0
+      return Err("git commit-tree merge failed: " + text::trim(ct2.stderr))
+    match utf8(ct2.stdout)
+      Some(s) => text::trim(s)
+      None => return Err("invalid commit-tree output")
+
+  // Step 3: Fast-forward main checkout using git itself
+  let ff = git_run_bytes(repo, ["merge", "--ff-only", target_oid], empty_env, bytes::empty())?
+  if ff.code != 0
+    let _ = git_run_bytes(repo, ["update-ref", "refs/graft/conflicts/" + co, commit_oid], empty_env, bytes::empty())
+    return Ok(LandBlocked(commit_oid, text::trim(ff.stderr)))
+  Ok(Landed(target_oid))

@@ -1,0 +1,164 @@
+import std::bytes
+import std::crypto
+import std::fs
+import std::process
+import std::sql
+
+test path_and_name_guards
+  assert(is_valid_name("hello.txt"))
+  assert(is_valid_name("._foo"))
+  assert(not is_valid_name(""))
+  assert(not is_valid_name("."))
+  assert(not is_valid_name(".."))
+  assert(not is_valid_name("a/b"))
+  assert(not is_valid_name(".git"))
+  assert(not is_valid_name(".GIT"))
+  assert(not is_valid_name(".Git"))
+  assert(is_valid_rel_path(""))
+  assert(is_valid_rel_path("src/main.ins"))
+  assert(not is_valid_rel_path("sub/.GIT/hooks"))
+  assert(not is_valid_rel_path("../escape"))
+  assert(not is_valid_rel_path("/abs"))
+  assert(is_side_name("._hello.txt"))
+  assert(is_side_name(".nfs.0001"))
+  assert(not is_side_name(".gitignore"))
+  assert(is_side_path("dir/._file"))
+  assert(not is_side_path("dir/file"))
+
+test xdr_roundtrip_and_bounds
+  let b = bytes::builder()
+  bytes::push_u32_be(b, 0x1234_5678)
+  bytes::push_u64_be(b, 0x0102_0304_0506_0708)
+  bytes::push_u32_be(b, 1)
+  bytes::push_xdr_string(b, "graft")
+  bytes::push_xdr_opaque(b, bytes("xy"))
+  let raw = bytes::finish(b)
+  let c0 = xdr_cursor(raw)
+  let r1 = match xdr_read_u32(c0)
+    Ok(v) => v
+    Err(e) => panic(e)
+  assert(r1.val == 0x1234_5678)
+  let r2 = match xdr_read_u64(r1.next)
+    Ok(v) => v
+    Err(e) => panic(e)
+  assert(r2.val == 0x0102_0304_0506_0708)
+  let r3 = match xdr_read_bool(r2.next)
+    Ok(v) => v
+    Err(e) => panic(e)
+  assert(r3.val)
+  let r4 = match xdr_read_string(r3.next, 255)
+    Ok(v) => v
+    Err(e) => panic(e)
+  assert(r4.val == "graft")
+  let r5 = match xdr_read_opaque(r4.next, 64)
+    Ok(v) => v
+    Err(e) => panic(e)
+  assert(r5.val == bytes("xy"))
+  assert(xdr_remaining(r5.next) == 0)
+
+  // Reject truncated inputs & invalid bools & oversized opaques
+  let bad_bool = bytes::u32_be(2)
+  let bres = match xdr_read_bool(xdr_cursor(bad_bool))
+    Err(_) => true
+    Ok(_) => false
+  assert(bres)
+  let big_len = bytes::u32_be(9999)
+  let ores = match xdr_read_opaque(xdr_cursor(big_len), 64)
+    Err(_) => true
+    Ok(_) => false
+  assert(ores)
+
+fn make_rpc_call_msg(xid: Int, prog: Int, vers: Int, proc: Int, body: Bytes) -> Bytes
+  let b = bytes::builder()
+  bytes::push_u32_be(b, xid)
+  bytes::push_u32_be(b, 0) // CALL
+  bytes::push_u32_be(b, 2) // RPC v2
+  bytes::push_u32_be(b, prog)
+  bytes::push_u32_be(b, vers)
+  bytes::push_u32_be(b, proc)
+  bytes::push_u32_be(b, 0) // AUTH_NONE cred
+  bytes::push_u32_be(b, 0)
+  bytes::push_u32_be(b, 0) // AUTH_NONE verf
+  bytes::push_u32_be(b, 0)
+  bytes::push(b, body)
+  bytes::finish(b)
+
+test nfs3_decoder_fuzz_under_asan
+  let dir = match fs::temp_dir("graft-fuzz-")
+    Ok(d) => d
+    Err(e) => panic(e)
+  let _ = process::run("git", ["init", "-q", "-b", "main"], dir)
+  let _ = process::run("git", ["config", "user.name", "Fuzz"], dir)
+  let _ = process::run("git", ["config", "user.email", "fuzz@example.com"], dir)
+  let _ = fs::write_file(dir + "/a.txt", "hello\n")
+  let _ = process::run("git", ["add", "."], dir)
+  let _ = process::run("git", ["commit", "-q", "-m", "init"], dir)
+
+  let repo = match git_discover_repo(dir)
+    Ok(r) => r
+    Err(e) => panic(e)
+  let db = match store_open(repo.git_dir)
+    Ok(d) => d
+    Err(e) => panic(e)
+  let eng0 = match vfs_init(repo, db)
+    Ok(e) => e
+    Err(e) => panic(e)
+  var eng = match vfs_create_checkout(eng0, "fuzz", dir + "/mnt")
+    Ok(e) => e
+    Err(e) => panic(e)
+
+  // Valid MOUNT + GETATTR + PATHCONF
+  let mnt_body = bytes::builder()
+  bytes::push_xdr_string(mnt_body, "/co/fuzz")
+  let mnt_rep = dispatch_rpc(eng, make_rpc_call_msg(1, 100005, 3, 1, bytes::finish(mnt_body)))
+  eng = mnt_rep.engine
+  assert(mnt_rep.packet.len() > 32)
+
+  // Fuzz 200 random / truncated / malformed RPC inputs against MOUNT & NFSv3 procs
+  200.times |i|
+    let rlen = (i * 17) % 128
+    let payload = match crypto::random_bytes(rlen)
+      Ok(p) => p
+      Err(_) => bytes::zeroes(rlen)
+    // Raw garbage
+    let r1 = dispatch_rpc(eng, payload)
+    eng = r1.engine
+    assert(r1.packet.len() >= 28)
+    // Valid RPC header with random proc & fuzzed body
+    let prog = if (i & 1) == 0 { 100003 } else { 100005 }
+    let proc = i % 24
+    let r2 = dispatch_rpc(eng, make_rpc_call_msg(i + 10, prog, 3, proc, payload))
+    eng = r2.engine
+    assert(r2.packet.len() >= 28)
+
+  // Reject hostile .GIT lookup & create
+  let hr = match vfs_ensure_handle(eng, "fuzz", "")
+    Ok(r) => r
+    Err(e) => panic(e)
+  eng = hr.engine
+  let root_fh = match hr.val
+    Some(h) => vfs_handle_bytes(h)
+    None => panic("missing root handle")
+  let lk = vfs_lookup(eng, root_fh, ".GIT")
+  assert(lk.status == nfs_err_noent())
+  let cr = vfs_create(eng, root_fh, ".GIT", false, 0o644)
+  assert(cr.status == nfs_err_perm())
+  let cr2 = vfs_create(eng, root_fh, "bad/name", false, 0o644)
+  assert(cr2.status == nfs_err_perm())
+
+  // Side store isolation for ._ files
+  let side_cr = vfs_create(eng, root_fh, "._a.txt", false, 0o644)
+  assert(side_cr.status == nfs_ok())
+  eng = side_cr.engine
+  assert(not fs::exists(graft_upper_dir(repo.git_dir, "fuzz") + "/._a.txt"))
+  assert(fs::exists(graft_side_dir(repo.git_dir, "fuzz") + "/._a.txt"))
+  let rd = vfs_readdir(eng, root_fh, 0, 64, false)
+  assert(rd.status == nfs_ok())
+  match rd.val
+    Some(out) =>
+      assert(not out.entries.any { it.name == "._a.txt" })
+      assert(out.entries.any { it.name == "a.txt" })
+    None => panic("missing readdir output")
+
+  let _ = sql::close(db)
+  let _ = fs::remove_all(dir)

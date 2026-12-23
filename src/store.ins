@@ -1,0 +1,295 @@
+import std::bytes
+import std::crypto
+import std::fs
+import std::json
+import std::sql
+import std::text
+
+struct CheckoutRec
+  name: String
+  base_oid: String
+  mount_dir: String
+  created_ms: Int
+
+struct HandleRec
+  handle_hex: String
+  checkout: String
+  rel_path: String
+  fileid: Int
+
+fn is_valid_checkout_name(name: String) -> Bool
+  if name.len() == 0 or name.len() > 64 { return false }
+  if name == "." or name == ".." { return false }
+  if bytes::index_of_byte(bytes(name), 0, 0) >= 0 { return false }
+  if name.contains("/") or name.contains("\\") or name.contains(" ") { return false }
+  if text::lower_ascii(name) == ".git" { return false }
+  true
+
+fn is_valid_name(name: String) -> Bool
+  if name.len() == 0 or name.len() > 255 { return false }
+  if name == "." or name == ".." { return false }
+  if bytes::index_of_byte(bytes(name), 0, 0) >= 0 { return false }
+  if name.contains("/") { return false }
+  if text::lower_ascii(name) == ".git" { return false }
+  true
+
+fn is_valid_rel_path(rel: String) -> Bool
+  if rel == "" { return true }
+  if starts_with(rel, "/") or ends_with(rel, "/") { return false }
+  let parts = text::split(rel, "/")
+  parts.all { is_valid_name(it) }
+
+fn is_side_name(name: String) -> Bool
+  starts_with(name, "._") or starts_with(name, ".nfs.")
+
+fn rel_base(rel: String) -> String
+  if rel == "" { return "" }
+  let parts = text::split(rel, "/")
+  match parts.get(parts.len() - 1)
+    Some(s) => s
+    None => rel
+
+fn rel_parent(rel: String) -> String
+  if rel == "" { return "" }
+  let parts = text::split(rel, "/")
+  if parts.len() <= 1 { return "" }
+  let parent_parts = (parts.len() - 1).map { List::at(parts, it) }
+  text::join(parent_parts, "/")
+
+fn rel_join(dir: String, name: String) -> String
+  if dir == "" { name } else { dir + "/" + name }
+
+fn is_side_path(rel: String) -> Bool
+  if rel == "" { return false }
+  let parts = text::split(rel, "/")
+  parts.any { is_side_name(it) }
+
+fn graft_state_dir(git_dir: String) -> String
+  git_dir + "/graft"
+
+fn graft_blobs_dir(git_dir: String) -> String
+  git_dir + "/graft/blobs"
+
+fn graft_co_dir(git_dir: String, co: String) -> String
+  git_dir + "/graft/co/" + co
+
+fn graft_upper_dir(git_dir: String, co: String) -> String
+  git_dir + "/graft/co/" + co + "/upper"
+
+fn graft_side_dir(git_dir: String, co: String) -> String
+  git_dir + "/graft/co/" + co + "/side"
+
+fn graft_lock_path(git_dir: String) -> String
+  git_dir + "/graft/land.lock"
+
+fn graft_db_path(git_dir: String) -> String
+  git_dir + "/graft/graft.db"
+
+fn graft_run_dir(repo_root: String) -> String
+  let home = match env::get("HOME")
+    Some(h) => h
+    None => "/tmp"
+  let hash = crypto::sha256_hex(repo_root)
+  let short = match bytes::take(bytes(hash), 12)
+    Some(b) => match utf8(b)
+      Some(s) => s
+      None => "repo"
+    None => "repo"
+  home + "/.graft/run/" + short
+
+fn graft_default_mount_dir(repo_root: String, co: String) -> String
+  let home = match env::get("HOME")
+    Some(h) => h
+    None => "/tmp"
+  let base = rel_base(repo_root)
+  let hash = crypto::sha256_hex(repo_root)
+  let short = match bytes::take(bytes(hash), 8)
+    Some(b) => match utf8(b)
+      Some(s) => s
+      None => "repo"
+    None => "repo"
+  home + "/.graft/mnt/" + base + "-" + short + "/" + co
+
+fn ensure_dir_0700(path: String) -> Result<Unit, String>
+  if not fs::exists(path)
+    fs::mkdir_all(path)?
+  let _ = fs::chmod(path, 0o700)
+  Ok(())
+
+fn store_open(git_dir: String) -> Result<SqlDb, String>
+  let state = graft_state_dir(git_dir)
+  ensure_dir_0700(state)?
+  ensure_dir_0700(graft_blobs_dir(git_dir))?
+  ensure_dir_0700(state + "/co")?
+  let db = sql::open(graft_db_path(git_dir))?
+  sql::exec_batch(db, "
+    CREATE TABLE IF NOT EXISTS checkouts (
+      name TEXT PRIMARY KEY,
+      base_oid TEXT NOT NULL,
+      mount_dir TEXT NOT NULL,
+      created_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS handles (
+      handle_hex TEXT PRIMARY KEY,
+      checkout TEXT NOT NULL,
+      rel_path TEXT NOT NULL,
+      fileid INTEGER NOT NULL,
+      UNIQUE(checkout, rel_path)
+    );
+    CREATE INDEX IF NOT EXISTS idx_handles_co_path ON handles(checkout, rel_path);
+    CREATE TABLE IF NOT EXISTS whiteouts (
+      checkout TEXT NOT NULL,
+      rel_path TEXT NOT NULL,
+      PRIMARY KEY(checkout, rel_path)
+    );
+    CREATE TABLE IF NOT EXISTS pinned (
+      checkout TEXT NOT NULL,
+      rel_path TEXT NOT NULL,
+      PRIMARY KEY(checkout, rel_path)
+    );
+    CREATE TABLE IF NOT EXISTS seq (
+      k TEXT PRIMARY KEY,
+      v INTEGER NOT NULL
+    );
+    INSERT OR IGNORE INTO seq(k, v) VALUES ('fileid', 100);
+  ")?
+  Ok(db)
+
+fn store_next_fileid(db: SqlDb) -> Result<Int, String>
+  let _ = sql::exec(db, "UPDATE seq SET v = v + 1 WHERE k = 'fileid'", [])?
+  sql::scalar_int(db, "SELECT v FROM seq WHERE k = 'fileid'", [], "v")
+
+fn store_put_checkout(db: SqlDb, rec: CheckoutRec) -> Result<Unit, String>
+  let _ = sql::exec(
+    db,
+    "INSERT OR REPLACE INTO checkouts(name, base_oid, mount_dir, created_ms) VALUES (?, ?, ?, ?)",
+    [sql::s(rec.name), sql::s(rec.base_oid), sql::s(rec.mount_dir), sql::i(rec.created_ms)],
+  )?
+  Ok(())
+
+fn store_update_base_oid(db: SqlDb, co: String, new_oid: String) -> Result<Unit, String>
+  let _ = sql::exec(
+    db,
+    "UPDATE checkouts SET base_oid = ? WHERE name = ?",
+    [sql::s(new_oid), sql::s(co)],
+  )?
+  Ok(())
+
+fn store_get_checkout(db: SqlDb, name: String) -> Result<Option<CheckoutRec>, String>
+  sql::one_as<CheckoutRec>(
+    db,
+    "SELECT name, base_oid, mount_dir, created_ms FROM checkouts WHERE name = ?",
+    [sql::s(name)],
+  )
+
+fn store_list_checkouts(db: SqlDb) -> Result<List<CheckoutRec>, String>
+  sql::query_as<CheckoutRec>(
+    db,
+    "SELECT name, base_oid, mount_dir, created_ms FROM checkouts ORDER BY created_ms ASC",
+    [],
+  )
+
+fn store_delete_checkout(db: SqlDb, name: String) -> Result<Unit, String>
+  let _ = sql::exec(db, "DELETE FROM handles WHERE checkout = ?", [sql::s(name)])?
+  let _ = sql::exec(db, "DELETE FROM whiteouts WHERE checkout = ?", [sql::s(name)])?
+  let _ = sql::exec(db, "DELETE FROM pinned WHERE checkout = ?", [sql::s(name)])?
+  let _ = sql::exec(db, "DELETE FROM checkouts WHERE name = ?", [sql::s(name)])?
+  Ok(())
+
+fn store_max_fileid(db: SqlDb) -> Result<Int, String>
+  sql::scalar_int(db, "SELECT COALESCE(MAX(fileid), 100) AS v FROM handles", [], "v")
+
+fn store_insert_handle(db: SqlDb, rec: HandleRec) -> Result<Unit, String>
+  let _ = sql::exec(
+    db,
+    "INSERT OR IGNORE INTO handles(handle_hex, checkout, rel_path, fileid) VALUES (?, ?, ?, ?)",
+    [sql::s(rec.handle_hex), sql::s(rec.checkout), sql::s(rec.rel_path), sql::i(rec.fileid)],
+  )?
+  Ok(())
+
+fn store_insert_handles_tx(tx: SqlDb, recs: List<HandleRec>) -> Result<Unit, String>
+  var err_msg = ""
+  recs.each |rec|
+    if err_msg == ""
+      match sql::exec(
+        tx,
+        "INSERT OR IGNORE INTO handles(handle_hex, checkout, rel_path, fileid) VALUES (?, ?, ?, ?)",
+        [sql::s(rec.handle_hex), sql::s(rec.checkout), sql::s(rec.rel_path), sql::i(rec.fileid)],
+      )
+        Ok(_) => ()
+        Err(e) => { err_msg = e }
+  if err_msg != "" { Err(err_msg) } else { Ok(()) }
+
+fn store_insert_handles_batch(db: SqlDb, recs: List<HandleRec>) -> Result<Unit, String>
+  if recs.len() == 0 { return Ok(()) }
+  sql::transaction(db, |tx| store_insert_handles_tx(tx, recs))
+
+fn store_get_or_create_handle(db: SqlDb, co: String, rel_path: String) -> Result<HandleRec, String>
+  let existing = sql::one_as<HandleRec>(
+    db,
+    "SELECT handle_hex, checkout, rel_path, fileid FROM handles WHERE checkout = ? AND rel_path = ?",
+    [sql::s(co), sql::s(rel_path)],
+  )?
+  match existing
+    Some(rec) => Ok(rec)
+    None =>
+      let rnd = crypto::random_bytes(16)?
+      let hex = crypto::hex(rnd)
+      let fid = if rel_path == "" { 2 } else { store_next_fileid(db)? }
+      let rec = HandleRec { handle_hex: hex, checkout: co, rel_path: rel_path, fileid: fid }
+      store_insert_handle(db, rec)?
+      Ok(rec)
+
+fn store_lookup_handle(db: SqlDb, handle_hex: String) -> Result<Option<HandleRec>, String>
+  sql::one_as<HandleRec>(
+    db,
+    "SELECT handle_hex, checkout, rel_path, fileid FROM handles WHERE handle_hex = ?",
+    [sql::s(handle_hex)],
+  )
+
+fn store_load_handles(db: SqlDb) -> Result<List<HandleRec>, String>
+  sql::query_as<HandleRec>(
+    db,
+    "SELECT handle_hex, checkout, rel_path, fileid FROM handles",
+    [],
+  )
+
+fn store_add_whiteout(db: SqlDb, co: String, rel_path: String) -> Result<Unit, String>
+  let _ = sql::exec(
+    db,
+    "INSERT OR IGNORE INTO whiteouts(checkout, rel_path) VALUES (?, ?)",
+    [sql::s(co), sql::s(rel_path)],
+  )?
+  Ok(())
+
+fn store_remove_whiteout(db: SqlDb, co: String, rel_path: String) -> Result<Unit, String>
+  let _ = sql::exec(
+    db,
+    "DELETE FROM whiteouts WHERE checkout = ? AND rel_path = ?",
+    [sql::s(co), sql::s(rel_path)],
+  )?
+  Ok(())
+
+fn store_clear_whiteouts(db: SqlDb, co: String) -> Result<Unit, String>
+  let _ = sql::exec(db, "DELETE FROM whiteouts WHERE checkout = ?", [sql::s(co)])?
+  Ok(())
+
+fn store_list_whiteouts(db: SqlDb, co: String) -> Result<List<String>, String>
+  let rows = sql::query(db, "SELECT rel_path FROM whiteouts WHERE checkout = ? ORDER BY rel_path ASC", [sql::s(co)])?
+  Ok(rows.map { match json::string(it, "rel_path") { Some(p) => p, None => "" } }.keep { it != "" })
+
+fn store_add_pin(db: SqlDb, co: String, rel_path: String) -> Result<Unit, String>
+  let _ = sql::exec(
+    db,
+    "INSERT OR IGNORE INTO pinned(checkout, rel_path) VALUES (?, ?)",
+    [sql::s(co), sql::s(rel_path)],
+  )?
+  Ok(())
+
+fn store_clear_pins(db: SqlDb, co: String) -> Result<Unit, String>
+  let _ = sql::exec(db, "DELETE FROM pinned WHERE checkout = ?", [sql::s(co)])?
+  Ok(())
+
+fn store_list_pins(db: SqlDb, co: String) -> Result<List<String>, String>
+  let rows = sql::query(db, "SELECT rel_path FROM pinned WHERE checkout = ?", [sql::s(co)])?
+  Ok(rows.map { match json::string(it, "rel_path") { Some(p) => p, None => "" } }.keep { it != "" })

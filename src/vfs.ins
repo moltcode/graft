@@ -1,0 +1,1348 @@
+import std::bytes
+import std::crypto
+import std::fs
+import std::map
+import std::sql
+import std::text
+
+// NFSv3 status codes
+fn nfs_ok() -> Int { 0 }
+fn nfs_err_perm() -> Int { 1 }
+fn nfs_err_noent() -> Int { 2 }
+fn nfs_err_io() -> Int { 5 }
+fn nfs_err_acces() -> Int { 13 }
+fn nfs_err_exist() -> Int { 17 }
+fn nfs_err_notdir() -> Int { 20 }
+fn nfs_err_isdir() -> Int { 21 }
+fn nfs_err_inval() -> Int { 22 }
+fn nfs_err_fbig() -> Int { 27 }
+fn nfs_err_nametoolong() -> Int { 63 }
+fn nfs_err_notempty() -> Int { 66 }
+fn nfs_err_stale() -> Int { 70 }
+fn nfs_err_notsupp() -> Int { 10004 }
+
+// NFSv3 ftype3
+fn nf3_reg() -> Int { 1 }
+fn nf3_dir() -> Int { 2 }
+fn nf3_blk() -> Int { 3 }
+fn nf3_chr() -> Int { 4 }
+fn nf3_lnk() -> Int { 5 }
+fn nf3_sock() -> Int { 6 }
+fn nf3_fifo() -> Int { 7 }
+
+struct VfsAttr
+  ftype: Int
+  mode: Int
+  nlink: Int
+  uid: Int
+  gid: Int
+  size: Int
+  fileid: Int
+  atime_sec: Int
+  atime_nsec: Int
+  mtime_sec: Int
+  mtime_nsec: Int
+  ctime_sec: Int
+  ctime_nsec: Int
+
+struct VfsDirEntry
+  name: String
+  fileid: Int
+  handle: Bytes
+  attr: Option<VfsAttr>
+
+struct CheckoutState
+  name: String
+  base_oid: String
+  mount_dir: String
+  base_tree: BaseTree
+  whiteouts: Map<String, Bool>
+  pinned: Map<String, Bool>
+  ignored_prefixes: List<String>
+
+struct VfsEngine
+  repo: RepoInfo
+  db: SqlDb
+  owner_uid: Int
+  owner_gid: Int
+  write_verf: Bytes
+  next_fileid: Int
+  checkouts: Map<String, CheckoutState>
+  by_hex: Map<String, HandleRec>
+  by_key: Map<String, HandleRec>
+
+struct VfsResult<T>
+  status: Int
+  val: Option<T>
+  engine: VfsEngine
+
+struct VfsLookupOut
+  handle: Bytes
+  attr: VfsAttr
+  dir_attr: VfsAttr
+
+struct VfsReadOut
+  data: Bytes
+  eof: Bool
+  attr: VfsAttr
+
+struct VfsWriteOut
+  count: Int
+  attr: VfsAttr
+
+struct VfsDirOut
+  entries: List<VfsDirEntry>
+  eof: Bool
+  dir_attr: VfsAttr
+
+fn lstat_exists(path: String) -> Bool
+  match fs::lstat(path)
+    Ok(_) => true
+    Err(_) => false
+
+fn ns_sec(ns: Int) -> Int
+  if ns <= 0 { 0 } else { ns / 1_000_000_000 }
+
+fn ns_rem(ns: Int) -> Int
+  if ns <= 0 { 0 } else { ns % 1_000_000_000 }
+
+fn stat_to_attr(st: StatInfo, fileid: Int, owner_uid: Int, owner_gid: Int) -> VfsAttr
+  let ft = match st.kind
+    "file" => nf3_reg()
+    "dir" => nf3_dir()
+    "symlink" => nf3_lnk()
+    "fifo" => nf3_fifo()
+    "socket" => nf3_sock()
+    "char" => nf3_chr()
+    "block" => nf3_blk()
+    _ => nf3_reg()
+  VfsAttr {
+    ftype: ft,
+    mode: st.mode & 0o7777,
+    nlink: if st.nlink > 0 { st.nlink } else { 1 },
+    uid: owner_uid,
+    gid: owner_gid,
+    size: st.size,
+    fileid: fileid,
+    atime_sec: ns_sec(st.atime_ns),
+    atime_nsec: ns_rem(st.atime_ns),
+    mtime_sec: ns_sec(st.mtime_ns),
+    mtime_nsec: ns_rem(st.mtime_ns),
+    ctime_sec: ns_sec(st.ctime_ns),
+    ctime_nsec: ns_rem(st.ctime_ns),
+  }
+
+fn synth_dir_attr(fileid: Int, owner_uid: Int, owner_gid: Int) -> VfsAttr
+  let now_sec = time_now_ms() / 1000
+  VfsAttr {
+    ftype: nf3_dir(),
+    mode: 0o755,
+    nlink: 2,
+    uid: owner_uid,
+    gid: owner_gid,
+    size: 4096,
+    fileid: fileid,
+    atime_sec: now_sec,
+    atime_nsec: 0,
+    mtime_sec: now_sec,
+    mtime_nsec: 0,
+    ctime_sec: now_sec,
+    ctime_nsec: 0,
+  }
+
+fn vfs_handle_key(co: String, rel: String) -> String
+  co + "\n" + rel
+
+fn vfs_init(repo: RepoInfo, db: SqlDb) -> Result<VfsEngine, String>
+  let root_st = fs::lstat(repo.root)?
+  let verf = crypto::random_bytes(8)?
+  let max_fid = store_max_fileid(db)?
+  let all_handles = store_load_handles(db)?
+  var by_hex: Map<String, HandleRec> = {}
+  var by_key: Map<String, HandleRec> = {}
+  all_handles.each |h|
+    by_hex = by_hex.insert(h.handle_hex, h)
+    by_key = by_key.insert(vfs_handle_key(h.checkout, h.rel_path), h)
+  let snap = git_status_snapshot(repo.root)?
+  let recs = store_list_checkouts(db)?
+  var checkouts: Map<String, CheckoutState> = {}
+  var err_msg = ""
+  recs.each |rec|
+    if err_msg == ""
+      match vfs_load_checkout_state(repo, db, rec, snap)
+        Ok(cs) => { checkouts = checkouts.insert(rec.name, cs) }
+        Err(e) => { err_msg = e }
+  if err_msg != "" { return Err(err_msg) }
+  Ok(VfsEngine {
+    repo: repo,
+    db: db,
+    owner_uid: root_st.uid,
+    owner_gid: root_st.gid,
+    write_verf: verf,
+    next_fileid: max_fid + 1,
+    checkouts: checkouts,
+    by_hex: by_hex,
+    by_key: by_key,
+  })
+
+fn vfs_load_checkout_state(
+  repo: RepoInfo,
+  db: SqlDb,
+  rec: CheckoutRec,
+  snap: StatusSnapshot,
+) -> Result<CheckoutState, String>
+  ensure_dir_0700(graft_upper_dir(repo.git_dir, rec.name))?
+  ensure_dir_0700(graft_side_dir(repo.git_dir, rec.name))?
+  let tree = git_ls_tree(repo.root, rec.base_oid)?
+  let ws = store_list_whiteouts(db, rec.name)?
+  var wmap: Map<String, Bool> = {}
+  ws.each |p|
+    wmap = wmap.insert(p, true)
+  let ps = store_list_pins(db, rec.name)?
+  var pmap: Map<String, Bool> = {}
+  ps.each |p|
+    pmap = pmap.insert(p, true)
+  // Also pin any currently dirty tracked paths in main workdir
+  snap.dirty.each |p|
+    if not pmap.contains(p)
+      pmap = pmap.insert(p, true)
+      let _ = store_add_pin(db, rec.name, p)
+  Ok(CheckoutState {
+    name: rec.name,
+    base_oid: rec.base_oid,
+    mount_dir: rec.mount_dir,
+    base_tree: tree,
+    whiteouts: wmap,
+    pinned: pmap,
+    ignored_prefixes: snap.ignored,
+  })
+
+fn vfs_mint_handle_mem(eng: VfsEngine, co: String, rel: String) -> Result<VfsResult<HandleRec>, String>
+  let key = vfs_handle_key(co, rel)
+  match eng.by_key.get(key)
+    Some(rec) => Ok(VfsResult { status: 0, val: Some(rec), engine: eng })
+    None =>
+      let rnd = crypto::random_bytes(16)?
+      let hex = crypto::hex(rnd)
+      let fid = if rel == "" { 2 } else { eng.next_fileid }
+      let next_fid = if rel == "" { eng.next_fileid } else { eng.next_fileid + 1 }
+      let rec = HandleRec { handle_hex: hex, checkout: co, rel_path: rel, fileid: fid }
+      let eng2 = VfsEngine {
+        ..eng,
+        next_fileid: next_fid,
+        by_hex: eng.by_hex.insert(hex, rec),
+        by_key: eng.by_key.insert(key, rec),
+      }
+      // status == 1 indicates newly minted (needs SQLite persist)
+      Ok(VfsResult { status: 1, val: Some(rec), engine: eng2 })
+
+fn vfs_ensure_handle(eng: VfsEngine, co: String, rel: String) -> Result<VfsResult<HandleRec>, String>
+  let r = vfs_mint_handle_mem(eng, co, rel)?
+  if r.status == 1
+    match r.val
+      Some(rec) => store_insert_handle(r.engine.db, rec)?
+      None => ()
+  Ok(VfsResult { status: nfs_ok(), val: r.val, engine: r.engine })
+
+fn vfs_resolve_handle(eng: VfsEngine, fh: Bytes) -> Option<HandleRec>
+  if fh.len() != 16 { return None }
+  let hex = crypto::hex(fh)
+  eng.by_hex.get(hex)
+
+fn vfs_handle_bytes(rec: HandleRec) -> Bytes
+  match crypto::from_hex(rec.handle_hex)
+    Ok(b) => b
+    Err(_) => bytes::zeroes(16)
+
+fn vfs_create_checkout(eng: VfsEngine, name: String, mount_dir: String) -> Result<VfsEngine, String>
+  if not is_valid_checkout_name(name)
+    return Err("invalid checkout name: {name}")
+  match eng.checkouts.get(name)
+    Some(_) => return Ok(eng)
+    None => ()
+  let head = git_head_oid(eng.repo.root)?
+  let rec = CheckoutRec {
+    name: name,
+    base_oid: head,
+    mount_dir: mount_dir,
+    created_ms: time_now_ms(),
+  }
+  store_put_checkout(eng.db, rec)?
+  let snap = git_status_snapshot(eng.repo.root)?
+  let cs = vfs_load_checkout_state(eng.repo, eng.db, rec, snap)?
+  let eng1 = VfsEngine { ..eng, checkouts: eng.checkouts.insert(name, cs) }
+  let r = vfs_ensure_handle(eng1, name, "")?
+  Ok(r.engine)
+
+fn vfs_drop_checkout(eng: VfsEngine, name: String) -> Result<VfsEngine, String>
+  store_delete_checkout(eng.db, name)?
+  let _ = fs::remove_all(graft_co_dir(eng.repo.git_dir, name))
+  // Rebuild handle maps without this checkout
+  var new_hex: Map<String, HandleRec> = {}
+  var new_key: Map<String, HandleRec> = {}
+  let all = store_load_handles(eng.db)?
+  all.each |h|
+    new_hex = new_hex.insert(h.handle_hex, h)
+    new_key = new_key.insert(vfs_handle_key(h.checkout, h.rel_path), h)
+  Ok(VfsEngine {
+    ..eng,
+    checkouts: eng.checkouts.remove(name),
+    by_hex: new_hex,
+    by_key: new_key,
+  })
+
+fn vfs_pin_path_all(eng: VfsEngine, rel: String, skip_co: String) -> VfsEngine
+  if rel == "" or not is_valid_rel_path(rel) { return eng }
+  var updated = eng.checkouts
+  let names = eng.checkouts.keys()
+  names.each |name|
+    if name != skip_co
+      match updated.get(name)
+        Some(cs) =>
+          if cs.base_tree.files.contains(rel) and not cs.pinned.contains(rel)
+            let _ = store_add_pin(eng.db, name, rel)
+            let cs2 = CheckoutState { ..cs, pinned: cs.pinned.insert(rel, true) }
+            updated = updated.insert(name, cs2)
+        None => ()
+  VfsEngine { ..eng, checkouts: updated }
+
+fn vfs_is_ignored_path(cs: CheckoutState, rel: String) -> Bool
+  if rel == "" { return false }
+  cs.ignored_prefixes.any |p|
+    rel == p or starts_with(rel, p + "/")
+
+fn vfs_is_whiteout(cs: CheckoutState, rel: String) -> Bool
+  if rel == "" { return false }
+  if cs.whiteouts.contains(rel) { return true }
+  var cur = rel_parent(rel)
+  var hidden = false
+  64.times
+    if cur != "" and not hidden
+      if cs.whiteouts.contains(cur) { hidden = true }
+      cur = rel_parent(cur)
+  hidden
+
+fn vfs_upper_path(eng: VfsEngine, co: String, rel: String) -> String
+  let base = graft_upper_dir(eng.repo.git_dir, co)
+  if rel == "" { base } else { base + "/" + rel }
+
+fn vfs_side_path(eng: VfsEngine, co: String, rel: String) -> String
+  let base = graft_side_dir(eng.repo.git_dir, co)
+  if rel == "" { base } else { base + "/" + rel }
+
+fn vfs_workdir_path(eng: VfsEngine, rel: String) -> String
+  if rel == "" { eng.repo.root } else { eng.repo.root + "/" + rel }
+
+// Resolve the real backing path for READ/GETATTR without copying.
+// Returns Ok(Some(abs_path)) for a file/dir/symlink on disk,
+// Ok(None) for a synthesized base directory that no longer exists in workdir,
+// Err(nfs_status) if ENOENT or error.
+type BackingLoc
+  OnDisk(String)
+  SynthDir
+  BaseSymlink(String)
+
+fn vfs_resolve_read(eng: VfsEngine, cs: CheckoutState, rel: String) -> Result<BackingLoc, Int>
+  if rel == ""
+    return Ok(OnDisk(eng.repo.root))
+  if not is_valid_rel_path(rel)
+    return Err(nfs_err_noent())
+  // Side store for ._ and .nfs.*
+  if is_side_path(rel)
+    let sp = vfs_side_path(eng, cs.name, rel)
+    if lstat_exists(sp) { return Ok(OnDisk(sp)) }
+    return Err(nfs_err_noent())
+  // Step 1: Upper layer (if present in upper, overrides everything including earlier ancestor whiteout)
+  let up = vfs_upper_path(eng, cs.name, rel)
+  if lstat_exists(up)
+    return Ok(OnDisk(up))
+  // Step 2: Whiteout check
+  if vfs_is_whiteout(cs, rel)
+    return Err(nfs_err_noent())
+  // Step 3: Base commit tree
+  match cs.base_tree.files.get(rel)
+    Some(be) =>
+      if cs.pinned.contains(rel)
+        match git_materialize_blob(eng.repo.root, eng.repo.git_dir, be.oid)
+          Ok(bp) =>
+            if be.is_symlink
+              match fs::read_file(bp)
+                Ok(target) => Ok(BaseSymlink(target))
+                Err(_) => Err(nfs_err_io())
+            else
+              Ok(OnDisk(bp))
+          Err(_) => Err(nfs_err_io())
+      else
+        let wp = vfs_workdir_path(eng, rel)
+        if lstat_exists(wp)
+          Ok(OnDisk(wp))
+        else
+          match git_materialize_blob(eng.repo.root, eng.repo.git_dir, be.oid)
+            Ok(bp) =>
+              if be.is_symlink
+                match fs::read_file(bp)
+                  Ok(target) => Ok(BaseSymlink(target))
+                  Err(_) => Err(nfs_err_io())
+              else
+                Ok(OnDisk(bp))
+            Err(_) => Err(nfs_err_io())
+    None =>
+      if cs.base_tree.dirs.contains(rel)
+        let wp = vfs_workdir_path(eng, rel)
+        if lstat_exists(wp) { Ok(OnDisk(wp)) } else { Ok(SynthDir) }
+      else if vfs_is_ignored_path(cs, rel)
+        let wp = vfs_workdir_path(eng, rel)
+        if lstat_exists(wp) { Ok(OnDisk(wp)) } else { Err(nfs_err_noent()) }
+      else
+        Err(nfs_err_noent())
+
+fn vfs_getattr_rel(eng: VfsEngine, cs: CheckoutState, rel: String, fileid: Int) -> Result<VfsAttr, Int>
+  match vfs_resolve_read(eng, cs, rel)?
+    OnDisk(p) =>
+      match fs::lstat(p)
+        Ok(st) =>
+          let attr = stat_to_attr(st, fileid, eng.owner_uid, eng.owner_gid)
+          // If reading from blob cache for a tracked base file, preserve its Git mode bits
+          match cs.base_tree.files.get(rel)
+            Some(be) =>
+              let up = vfs_upper_path(eng, cs.name, rel)
+              if not lstat_exists(up) and starts_with(p, graft_blobs_dir(eng.repo.git_dir))
+                Ok(VfsAttr { ..attr, mode: be.mode & 0o777, ftype: if be.is_symlink { nf3_lnk() } else { nf3_reg() } })
+              else
+                Ok(attr)
+            None => Ok(attr)
+        Err(_) => Err(nfs_err_noent())
+    SynthDir => Ok(synth_dir_attr(fileid, eng.owner_uid, eng.owner_gid))
+    BaseSymlink(target) =>
+      let now_sec = time_now_ms() / 1000
+      Ok(VfsAttr {
+        ftype: nf3_lnk(),
+        mode: 0o777,
+        nlink: 1,
+        uid: eng.owner_uid,
+        gid: eng.owner_gid,
+        size: bytes(target).len(),
+        fileid: fileid,
+        atime_sec: now_sec,
+        atime_nsec: 0,
+        mtime_sec: now_sec,
+        mtime_nsec: 0,
+        ctime_sec: now_sec,
+        ctime_nsec: 0,
+      })
+
+// Copy-on-write with hash check guarantee (Morpheus Section 2).
+// Ensures a writable copy exists in upper/ (or side/ for ._/.nfs.*).
+struct CowOut
+  path: String
+  engine: VfsEngine
+
+fn vfs_ensure_parent_dir(abs_path: String) -> Result<Unit, Int>
+  let parent = rel_parent(abs_path)
+  if parent == "" or fs::exists(parent) { return Ok(()) }
+  match fs::mkdir_all(parent)
+    Ok(_) => Ok(())
+    Err(_) => Err(nfs_err_io())
+
+fn vfs_copy_from_blob(eng: VfsEngine, oid: String, dst: String, mode: Int, is_symlink: Bool) -> Result<Unit, Int>
+  let bp = match git_materialize_blob(eng.repo.root, eng.repo.git_dir, oid)
+    Ok(p) => p
+    Err(_) => return Err(nfs_err_io())
+  if is_symlink
+    let target = match fs::read_file(bp)
+      Ok(s) => s
+      Err(_) => return Err(nfs_err_io())
+    match fs::symlink(target, dst)
+      Ok(_) => Ok(())
+      Err(_) => Err(nfs_err_io())
+  else
+    match fs::clone(bp, dst)
+      Ok(_) =>
+        let _ = fs::chmod(dst, mode & 0o777)
+        Ok(())
+      Err(_) => Err(nfs_err_io())
+
+fn vfs_ensure_upper(eng: VfsEngine, cs: CheckoutState, rel: String) -> Result<CowOut, Int>
+  if rel == ""
+    let up = vfs_upper_path(eng, cs.name, "")
+    return Ok(CowOut { path: up, engine: eng })
+  if not is_valid_rel_path(rel)
+    return Err(nfs_err_perm())
+  if is_side_path(rel)
+    let sp = vfs_side_path(eng, cs.name, rel)
+    vfs_ensure_parent_dir(sp)?
+    if lstat_exists(sp) { return Ok(CowOut { path: sp, engine: eng }) }
+    return Err(nfs_err_noent())
+
+  let up = vfs_upper_path(eng, cs.name, rel)
+  if lstat_exists(up)
+    return Ok(CowOut { path: up, engine: eng })
+  if vfs_is_whiteout(cs, rel)
+    return Err(nfs_err_noent())
+
+  vfs_ensure_parent_dir(up)?
+  match cs.base_tree.files.get(rel)
+    Some(be) =>
+      let wp = vfs_workdir_path(eng, rel)
+      if not cs.pinned.contains(rel) and lstat_exists(wp)
+        if be.is_symlink
+          let target = match fs::readlink(wp)
+            Ok(t) => t
+            Err(_) => ""
+          let ok_hash = match git_hash_bytes(eng.repo.root, bytes(target))
+            Ok(h) => h == be.oid
+            Err(_) => false
+          if ok_hash
+            match fs::symlink(target, up)
+              Ok(_) => Ok(CowOut { path: up, engine: eng })
+              Err(_) => Err(nfs_err_io())
+          else
+            let _ = store_add_pin(eng.db, cs.name, rel)
+            let cs2 = CheckoutState { ..cs, pinned: cs.pinned.insert(rel, true) }
+            let eng2 = VfsEngine { ..eng, checkouts: eng.checkouts.insert(cs.name, cs2) }
+            vfs_copy_from_blob(eng2, be.oid, up, be.mode, true)?
+            Ok(CowOut { path: up, engine: eng2 })
+        else
+          // Clone first to eliminate TOCTOU race, then verify git blob hash matches base_oid
+          let tmp = up + ".graft-cow"
+          let _ = fs::remove(tmp)
+          match fs::clone(wp, tmp)
+            Ok(_) =>
+              let ok_hash = match git_hash_file(eng.repo.root, tmp)
+                Ok(h) => h == be.oid
+                Err(_) => false
+              if ok_hash
+                match fs::rename(tmp, up)
+                  Ok(_) =>
+                    let _ = fs::chmod(up, be.mode & 0o777)
+                    Ok(CowOut { path: up, engine: eng })
+                  Err(_) =>
+                    let _ = fs::remove(tmp)
+                    Err(nfs_err_io())
+              else
+                let _ = fs::remove(tmp)
+                let _ = store_add_pin(eng.db, cs.name, rel)
+                let cs2 = CheckoutState { ..cs, pinned: cs.pinned.insert(rel, true) }
+                let eng2 = VfsEngine { ..eng, checkouts: eng.checkouts.insert(cs.name, cs2) }
+                vfs_copy_from_blob(eng2, be.oid, up, be.mode, false)?
+                Ok(CowOut { path: up, engine: eng2 })
+            Err(_) =>
+              vfs_copy_from_blob(eng, be.oid, up, be.mode, false)?
+              Ok(CowOut { path: up, engine: eng })
+      else
+        vfs_copy_from_blob(eng, be.oid, up, be.mode, be.is_symlink)?
+        Ok(CowOut { path: up, engine: eng })
+    None =>
+      if cs.base_tree.dirs.contains(rel)
+        match fs::mkdir_all(up)
+          Ok(_) => Ok(CowOut { path: up, engine: eng })
+          Err(_) => Err(nfs_err_io())
+      else if vfs_is_ignored_path(cs, rel)
+        let wp = vfs_workdir_path(eng, rel)
+        match fs::lstat(wp)
+          Err(_) => Err(nfs_err_noent())
+          Ok(st) =>
+            if st.kind == "dir"
+              match fs::mkdir_all(up)
+                Ok(_) => Ok(CowOut { path: up, engine: eng })
+                Err(_) => Err(nfs_err_io())
+            else if st.kind == "symlink"
+              match fs::readlink(wp)
+                Ok(t) => match fs::symlink(t, up)
+                  Ok(_) => Ok(CowOut { path: up, engine: eng })
+                  Err(_) => Err(nfs_err_io())
+                Err(_) => Err(nfs_err_io())
+            else
+              match fs::clone(wp, up)
+                Ok(_) => Ok(CowOut { path: up, engine: eng })
+                Err(_) => Err(nfs_err_io())
+      else
+        Err(nfs_err_noent())
+
+// Owner-writes helper: temporarily enable owner write bit if file is read-only (e.g. 0444).
+fn vfs_pwrite_owner(path: String, offset: Int, data: Bytes, do_sync: Bool) -> Result<Int, Int>
+  let st = match fs::lstat(path)
+    Ok(s) => s
+    Err(_) => return Err(nfs_err_noent())
+  let orig_mode = st.mode & 0o7777
+  let need_chmod = (orig_mode & 0o200) == 0
+  if need_chmod
+    let _ = fs::chmod(path, orig_mode | 0o200)
+  let res = match fs::open_rw(path, false, false, orig_mode)
+    Err(_) => Err(nfs_err_io())
+    Ok(f) =>
+      let wr = fs::pwrite(f, offset, data)
+      if do_sync
+        let _ = fs::fsync(f)
+      let _ = fs::close(f)
+      match wr
+        Ok(n) => Ok(n)
+        Err(_) => Err(nfs_err_io())
+  if need_chmod
+    let _ = fs::chmod(path, orig_mode)
+  res
+
+fn vfs_truncate_owner(path: String, new_size: Int) -> Result<Unit, Int>
+  let st = match fs::lstat(path)
+    Ok(s) => s
+    Err(_) => return Err(nfs_err_noent())
+  let orig_mode = st.mode & 0o7777
+  let need_chmod = (orig_mode & 0o200) == 0
+  if need_chmod
+    let _ = fs::chmod(path, orig_mode | 0o200)
+  let res = match fs::open_rw(path, false, false, orig_mode)
+    Err(_) => Err(nfs_err_io())
+    Ok(f) =>
+      let tr = fs::ftruncate(f, new_size)
+      let _ = fs::close(f)
+      match tr
+        Ok(_) => Ok(())
+        Err(_) => Err(nfs_err_io())
+  if need_chmod
+    let _ = fs::chmod(path, orig_mode)
+  res
+
+// ---------------------------------------------------------------------------
+// High-level VFS Operations invoked by NFSv3
+// ---------------------------------------------------------------------------
+
+fn vfs_getattr(eng: VfsEngine, fh: Bytes) -> VfsResult<VfsAttr>
+  match vfs_resolve_handle(eng, fh)
+    None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+    Some(h) => match eng.checkouts.get(h.checkout)
+      None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+      Some(cs) => match vfs_getattr_rel(eng, cs, h.rel_path, h.fileid)
+        Ok(a) => VfsResult { status: nfs_ok(), val: Some(a), engine: eng }
+        Err(st) => VfsResult { status: st, val: None, engine: eng }
+
+fn vfs_lookup(eng: VfsEngine, dir_fh: Bytes, name: String) -> VfsResult<VfsLookupOut>
+  match vfs_resolve_handle(eng, dir_fh)
+    None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+    Some(dh) => match eng.checkouts.get(dh.checkout)
+      None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+      Some(cs) =>
+        let dir_attr = match vfs_getattr_rel(eng, cs, dh.rel_path, dh.fileid)
+          Ok(a) => a
+          Err(st) => return VfsResult { status: st, val: None, engine: eng }
+        if dir_attr.ftype != nf3_dir()
+          return VfsResult { status: nfs_err_notdir(), val: None, engine: eng }
+        if name == "."
+          return VfsResult {
+            status: nfs_ok(),
+            val: Some(VfsLookupOut { handle: dir_fh, attr: dir_attr, dir_attr: dir_attr }),
+            engine: eng,
+          }
+        let target_rel = if name == ".."
+          rel_parent(dh.rel_path)
+        else
+          if not is_valid_name(name)
+            return VfsResult { status: nfs_err_noent(), val: None, engine: eng }
+          rel_join(dh.rel_path, name)
+        // Check existence first so we don't mint handles for nonexistent paths
+        match vfs_resolve_read(eng, cs, target_rel)
+          Err(st) => VfsResult { status: st, val: None, engine: eng }
+          Ok(_) =>
+            match vfs_ensure_handle(eng, cs.name, target_rel)
+              Err(_) => VfsResult { status: nfs_err_io(), val: None, engine: eng }
+              Ok(hr) => match hr.val
+                None => VfsResult { status: nfs_err_io(), val: None, engine: hr.engine }
+                Some(hrec) =>
+                  match vfs_getattr_rel(hr.engine, cs, target_rel, hrec.fileid)
+                    Err(st) => VfsResult { status: st, val: None, engine: hr.engine }
+                    Ok(attr) => VfsResult {
+                      status: nfs_ok(),
+                      val: Some(VfsLookupOut {
+                        handle: vfs_handle_bytes(hrec),
+                        attr: attr,
+                        dir_attr: dir_attr,
+                      }),
+                      engine: hr.engine,
+                    }
+
+fn vfs_readlink(eng: VfsEngine, fh: Bytes) -> VfsResult<String>
+  match vfs_resolve_handle(eng, fh)
+    None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+    Some(h) => match eng.checkouts.get(h.checkout)
+      None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+      Some(cs) => match vfs_resolve_read(eng, cs, h.rel_path)
+        Err(st) => VfsResult { status: st, val: None, engine: eng }
+        Ok(BaseSymlink(target)) => VfsResult { status: nfs_ok(), val: Some(target), engine: eng }
+        Ok(OnDisk(p)) => match fs::readlink(p)
+          Ok(t) => VfsResult { status: nfs_ok(), val: Some(t), engine: eng }
+          Err(_) => VfsResult { status: nfs_err_inval(), val: None, engine: eng }
+        Ok(SynthDir) => VfsResult { status: nfs_err_inval(), val: None, engine: eng }
+
+fn vfs_read(eng: VfsEngine, fh: Bytes, offset: Int, count: Int) -> VfsResult<VfsReadOut>
+  if offset < 0 or count < 0
+    return VfsResult { status: nfs_err_inval(), val: None, engine: eng }
+  let capped = if count > 131072 { 131072 } else { count }
+  match vfs_resolve_handle(eng, fh)
+    None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+    Some(h) => match eng.checkouts.get(h.checkout)
+      None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+      Some(cs) =>
+        let attr = match vfs_getattr_rel(eng, cs, h.rel_path, h.fileid)
+          Ok(a) => a
+          Err(st) => return VfsResult { status: st, val: None, engine: eng }
+        if attr.ftype == nf3_dir()
+          return VfsResult { status: nfs_err_isdir(), val: None, engine: eng }
+        match vfs_resolve_read(eng, cs, h.rel_path)
+          Err(st) => VfsResult { status: st, val: None, engine: eng }
+          Ok(OnDisk(p)) =>
+            match fs::open_ro(p)
+              Err(_) => VfsResult { status: nfs_err_io(), val: None, engine: eng }
+              Ok(f) =>
+                let data_res = fs::pread(f, offset, capped)
+                let _ = fs::close(f)
+                match data_res
+                  Err(_) => VfsResult { status: nfs_err_io(), val: None, engine: eng }
+                  Ok(data) =>
+                    let eof = offset + data.len() >= attr.size
+                    VfsResult {
+                      status: nfs_ok(),
+                      val: Some(VfsReadOut { data: data, eof: eof, attr: attr }),
+                      engine: eng,
+                    }
+          Ok(_) => VfsResult { status: nfs_err_inval(), val: None, engine: eng }
+
+fn vfs_write(eng: VfsEngine, fh: Bytes, offset: Int, data: Bytes, stable: Int) -> VfsResult<VfsWriteOut>
+  if offset < 0
+    return VfsResult { status: nfs_err_inval(), val: None, engine: eng }
+  match vfs_resolve_handle(eng, fh)
+    None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+    Some(h) => match eng.checkouts.get(h.checkout)
+      None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+      Some(cs) =>
+        let cow = match vfs_ensure_upper(eng, cs, h.rel_path)
+          Ok(c) => c
+          Err(st) => return VfsResult { status: st, val: None, engine: eng }
+        let written = match vfs_pwrite_owner(cow.path, offset, data, stable != 0)
+          Ok(n) => n
+          Err(st) => return VfsResult { status: st, val: None, engine: cow.engine }
+        let cs2 = match cow.engine.checkouts.get(cs.name)
+          Some(c) => c
+          None => cs
+        let attr = match vfs_getattr_rel(cow.engine, cs2, h.rel_path, h.fileid)
+          Ok(a) => a
+          Err(st) => return VfsResult { status: st, val: None, engine: cow.engine }
+        VfsResult {
+          status: nfs_ok(),
+          val: Some(VfsWriteOut { count: written, attr: attr }),
+          engine: cow.engine,
+        }
+
+fn vfs_setattr(
+  eng: VfsEngine,
+  fh: Bytes,
+  set_mode: Option<Int>,
+  set_size: Option<Int>,
+  set_atime_ns: Int,
+  set_mtime_ns: Int,
+) -> VfsResult<VfsAttr>
+  match vfs_resolve_handle(eng, fh)
+    None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+    Some(h) => match eng.checkouts.get(h.checkout)
+      None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+      Some(cs) =>
+        let cow = match vfs_ensure_upper(eng, cs, h.rel_path)
+          Ok(c) => c
+          Err(st) => return VfsResult { status: st, val: None, engine: eng }
+        match set_size
+          Some(sz) =>
+            match vfs_truncate_owner(cow.path, sz)
+              Ok(_) => ()
+              Err(st) => return VfsResult { status: st, val: None, engine: cow.engine }
+          None => ()
+        match set_mode
+          Some(m) =>
+            match fs::chmod(cow.path, m & 0o7777)
+              Ok(_) => ()
+              Err(_) => return VfsResult { status: nfs_err_perm(), val: None, engine: cow.engine }
+          None => ()
+        if set_atime_ns >= 0 or set_mtime_ns >= 0
+          let _ = fs::utimes(cow.path, set_atime_ns, set_mtime_ns)
+        let cs2 = match cow.engine.checkouts.get(cs.name)
+          Some(c) => c
+          None => cs
+        match vfs_getattr_rel(cow.engine, cs2, h.rel_path, h.fileid)
+          Ok(a) => VfsResult { status: nfs_ok(), val: Some(a), engine: cow.engine }
+          Err(st) => VfsResult { status: st, val: None, engine: cow.engine }
+
+fn vfs_clear_whiteout(eng: VfsEngine, cs: CheckoutState, rel: String) -> VfsEngine
+  if not cs.whiteouts.contains(rel) { return eng }
+  let _ = store_remove_whiteout(eng.db, cs.name, rel)
+  let cs2 = CheckoutState { ..cs, whiteouts: cs.whiteouts.remove(rel) }
+  VfsEngine { ..eng, checkouts: eng.checkouts.insert(cs.name, cs2) }
+
+fn vfs_mark_whiteout(eng: VfsEngine, cs: CheckoutState, rel: String) -> VfsEngine
+  if cs.whiteouts.contains(rel) { return eng }
+  let _ = store_add_whiteout(eng.db, cs.name, rel)
+  let cs2 = CheckoutState { ..cs, whiteouts: cs.whiteouts.insert(rel, true) }
+  VfsEngine { ..eng, checkouts: eng.checkouts.insert(cs.name, cs2) }
+
+fn vfs_create(
+  eng: VfsEngine,
+  dir_fh: Bytes,
+  name: String,
+  guarded: Bool,
+  mode: Int,
+) -> VfsResult<VfsLookupOut>
+  if not is_valid_name(name)
+    return VfsResult { status: nfs_err_perm(), val: None, engine: eng }
+  match vfs_resolve_handle(eng, dir_fh)
+    None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+    Some(dh) => match eng.checkouts.get(dh.checkout)
+      None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+      Some(cs) =>
+        let target_rel = rel_join(dh.rel_path, name)
+        let exists_now = match vfs_resolve_read(eng, cs, target_rel)
+          Ok(_) => true
+          Err(_) => false
+        if guarded and exists_now
+          return VfsResult { status: nfs_err_exist(), val: None, engine: eng }
+        let dst = if is_side_path(target_rel)
+          vfs_side_path(eng, cs.name, target_rel)
+        else
+          vfs_upper_path(eng, cs.name, target_rel)
+        match vfs_ensure_parent_dir(dst)
+          Ok(_) => ()
+          Err(st) => return VfsResult { status: st, val: None, engine: eng }
+        let eff_mode = if mode > 0 { mode & 0o777 } else { 0o644 }
+        let create_mode = eff_mode | 0o200
+        let f_res = if lstat_exists(dst)
+          let _ = fs::chmod(dst, create_mode)
+          fs::open_rw(dst, false, false, create_mode)
+        else
+          fs::open_rw(dst, true, false, create_mode)
+        match f_res
+          Err(_) => return VfsResult { status: nfs_err_io(), val: None, engine: eng }
+          Ok(f) =>
+            let _ = fs::ftruncate(f, 0)
+            let _ = fs::close(f)
+        let _ = fs::chmod(dst, eff_mode)
+        let eng1 = if is_side_path(target_rel) { eng } else { vfs_clear_whiteout(eng, cs, target_rel) }
+        let hr = match vfs_ensure_handle(eng1, cs.name, target_rel)
+          Ok(r) => r
+          Err(_) => return VfsResult { status: nfs_err_io(), val: None, engine: eng1 }
+        let hrec = match hr.val
+          Some(r) => r
+          None => return VfsResult { status: nfs_err_io(), val: None, engine: hr.engine }
+        let cs2 = match hr.engine.checkouts.get(cs.name)
+          Some(c) => c
+          None => cs
+        let attr = match vfs_getattr_rel(hr.engine, cs2, target_rel, hrec.fileid)
+          Ok(a) => a
+          Err(st) => return VfsResult { status: st, val: None, engine: hr.engine }
+        let dir_attr = match vfs_getattr_rel(hr.engine, cs2, dh.rel_path, dh.fileid)
+          Ok(a) => a
+          Err(_) => synth_dir_attr(dh.fileid, eng.owner_uid, eng.owner_gid)
+        VfsResult {
+          status: nfs_ok(),
+          val: Some(VfsLookupOut {
+            handle: vfs_handle_bytes(hrec),
+            attr: attr,
+            dir_attr: dir_attr,
+          }),
+          engine: hr.engine,
+        }
+
+fn vfs_mkdir(eng: VfsEngine, dir_fh: Bytes, name: String, mode: Int) -> VfsResult<VfsLookupOut>
+  if not is_valid_name(name)
+    return VfsResult { status: nfs_err_perm(), val: None, engine: eng }
+  match vfs_resolve_handle(eng, dir_fh)
+    None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+    Some(dh) => match eng.checkouts.get(dh.checkout)
+      None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+      Some(cs) =>
+        let target_rel = rel_join(dh.rel_path, name)
+        match vfs_resolve_read(eng, cs, target_rel)
+          Ok(_) => return VfsResult { status: nfs_err_exist(), val: None, engine: eng }
+          Err(_) => ()
+        let dst = if is_side_path(target_rel)
+          vfs_side_path(eng, cs.name, target_rel)
+        else
+          vfs_upper_path(eng, cs.name, target_rel)
+        match vfs_ensure_parent_dir(dst)
+          Ok(_) => ()
+          Err(st) => return VfsResult { status: st, val: None, engine: eng }
+        let eff_mode = if mode > 0 { mode & 0o777 } else { 0o755 }
+        match fs::mkdir(dst, eff_mode | 0o700)
+          Ok(_) => ()
+          Err(_) => return VfsResult { status: nfs_err_exist(), val: None, engine: eng }
+        let _ = fs::chmod(dst, eff_mode)
+        let eng1 = if is_side_path(target_rel) { eng } else { vfs_clear_whiteout(eng, cs, target_rel) }
+        let hr = match vfs_ensure_handle(eng1, cs.name, target_rel)
+          Ok(r) => r
+          Err(_) => return VfsResult { status: nfs_err_io(), val: None, engine: eng1 }
+        let hrec = match hr.val
+          Some(r) => r
+          None => return VfsResult { status: nfs_err_io(), val: None, engine: hr.engine }
+        let cs2 = match hr.engine.checkouts.get(cs.name)
+          Some(c) => c
+          None => cs
+        let attr = match vfs_getattr_rel(hr.engine, cs2, target_rel, hrec.fileid)
+          Ok(a) => a
+          Err(st) => return VfsResult { status: st, val: None, engine: hr.engine }
+        let dir_attr = match vfs_getattr_rel(hr.engine, cs2, dh.rel_path, dh.fileid)
+          Ok(a) => a
+          Err(_) => synth_dir_attr(dh.fileid, eng.owner_uid, eng.owner_gid)
+        VfsResult {
+          status: nfs_ok(),
+          val: Some(VfsLookupOut {
+            handle: vfs_handle_bytes(hrec),
+            attr: attr,
+            dir_attr: dir_attr,
+          }),
+          engine: hr.engine,
+        }
+
+fn vfs_symlink(eng: VfsEngine, dir_fh: Bytes, name: String, target: String) -> VfsResult<VfsLookupOut>
+  if not is_valid_name(name)
+    return VfsResult { status: nfs_err_perm(), val: None, engine: eng }
+  match vfs_resolve_handle(eng, dir_fh)
+    None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+    Some(dh) => match eng.checkouts.get(dh.checkout)
+      None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+      Some(cs) =>
+        let target_rel = rel_join(dh.rel_path, name)
+        match vfs_resolve_read(eng, cs, target_rel)
+          Ok(_) => return VfsResult { status: nfs_err_exist(), val: None, engine: eng }
+          Err(_) => ()
+        let dst = if is_side_path(target_rel)
+          vfs_side_path(eng, cs.name, target_rel)
+        else
+          vfs_upper_path(eng, cs.name, target_rel)
+        match vfs_ensure_parent_dir(dst)
+          Ok(_) => ()
+          Err(st) => return VfsResult { status: st, val: None, engine: eng }
+        match fs::symlink(target, dst)
+          Ok(_) => ()
+          Err(_) => return VfsResult { status: nfs_err_io(), val: None, engine: eng }
+        let eng1 = if is_side_path(target_rel) { eng } else { vfs_clear_whiteout(eng, cs, target_rel) }
+        let hr = match vfs_ensure_handle(eng1, cs.name, target_rel)
+          Ok(r) => r
+          Err(_) => return VfsResult { status: nfs_err_io(), val: None, engine: eng1 }
+        let hrec = match hr.val
+          Some(r) => r
+          None => return VfsResult { status: nfs_err_io(), val: None, engine: hr.engine }
+        let cs2 = match hr.engine.checkouts.get(cs.name)
+          Some(c) => c
+          None => cs
+        let attr = match vfs_getattr_rel(hr.engine, cs2, target_rel, hrec.fileid)
+          Ok(a) => a
+          Err(st) => return VfsResult { status: st, val: None, engine: hr.engine }
+        let dir_attr = match vfs_getattr_rel(hr.engine, cs2, dh.rel_path, dh.fileid)
+          Ok(a) => a
+          Err(_) => synth_dir_attr(dh.fileid, eng.owner_uid, eng.owner_gid)
+        VfsResult {
+          status: nfs_ok(),
+          val: Some(VfsLookupOut {
+            handle: vfs_handle_bytes(hrec),
+            attr: attr,
+            dir_attr: dir_attr,
+          }),
+          engine: hr.engine,
+        }
+
+fn vfs_list_dir_names(eng: VfsEngine, cs: CheckoutState, dir_rel: String) -> List<String>
+  var seen: Map<String, Bool> = {}
+  var names: List<String> = []
+
+  // 1. Base tree children
+  if not vfs_is_whiteout(cs, dir_rel)
+    match cs.base_tree.dirs.get(dir_rel)
+      Some(kids) =>
+        kids.each |n|
+          if is_valid_name(n) and not is_side_name(n)
+            let child_rel = rel_join(dir_rel, n)
+            if not vfs_is_whiteout(cs, child_rel) and not seen.contains(n)
+              seen = seen.insert(n, true)
+              names = names.push(n)
+      None => ()
+
+    // 2. Ignored build caches read-only pass-through
+    if vfs_is_ignored_path(cs, dir_rel)
+      let wp = vfs_workdir_path(eng, dir_rel)
+      match fs::list_dir(wp)
+        Ok(kids) =>
+          kids.each |n|
+            if is_valid_name(n) and not is_side_name(n)
+              let child_rel = rel_join(dir_rel, n)
+              if not vfs_is_whiteout(cs, child_rel) and not seen.contains(n)
+                seen = seen.insert(n, true)
+                names = names.push(n)
+        Err(_) => ()
+    else
+      cs.ignored_prefixes.each |ign|
+        if rel_parent(ign) == dir_rel
+          let n = rel_base(ign)
+          if is_valid_name(n) and not is_side_name(n) and not vfs_is_whiteout(cs, ign)
+            if lstat_exists(vfs_workdir_path(eng, ign)) and not seen.contains(n)
+              seen = seen.insert(n, true)
+              names = names.push(n)
+
+  // 3. Upper layer children
+  let up_dir = vfs_upper_path(eng, cs.name, dir_rel)
+  if fs::is_dir(up_dir)
+    match fs::list_dir(up_dir)
+      Ok(kids) =>
+        kids.each |n|
+          if is_valid_name(n) and not is_side_name(n) and not seen.contains(n)
+            seen = seen.insert(n, true)
+            names = names.push(n)
+      Err(_) => ()
+
+  names.sort { it }
+
+fn vfs_remove(eng: VfsEngine, dir_fh: Bytes, name: String) -> VfsResult<VfsAttr>
+  if not is_valid_name(name)
+    return VfsResult { status: nfs_err_perm(), val: None, engine: eng }
+  match vfs_resolve_handle(eng, dir_fh)
+    None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+    Some(dh) => match eng.checkouts.get(dh.checkout)
+      None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+      Some(cs) =>
+        let target_rel = rel_join(dh.rel_path, name)
+        if is_side_path(target_rel)
+          let sp = vfs_side_path(eng, cs.name, target_rel)
+          if not lstat_exists(sp)
+            return VfsResult { status: nfs_err_noent(), val: None, engine: eng }
+          let _ = fs::remove(sp)
+          let dir_attr = match vfs_getattr_rel(eng, cs, dh.rel_path, dh.fileid)
+            Ok(a) => a
+            Err(_) => synth_dir_attr(dh.fileid, eng.owner_uid, eng.owner_gid)
+          return VfsResult { status: nfs_ok(), val: Some(dir_attr), engine: eng }
+        // Check target exists and is not a directory
+        let existing = match vfs_resolve_read(eng, cs, target_rel)
+          Ok(loc) => loc
+          Err(st) => return VfsResult { status: st, val: None, engine: eng }
+        let is_dir_target = match existing
+          SynthDir => true
+          BaseSymlink(_) => false
+          OnDisk(p) => match fs::lstat(p)
+            Ok(st) => st.kind == "dir"
+            Err(_) => false
+        if is_dir_target
+          return VfsResult { status: nfs_err_isdir(), val: None, engine: eng }
+        let up = vfs_upper_path(eng, cs.name, target_rel)
+        if lstat_exists(up)
+          let _ = fs::remove(up)
+        let in_base = cs.base_tree.files.contains(target_rel) or vfs_is_ignored_path(cs, target_rel)
+        let eng1 = if in_base { vfs_mark_whiteout(eng, cs, target_rel) } else { eng }
+        let cs2 = match eng1.checkouts.get(cs.name)
+          Some(c) => c
+          None => cs
+        let dir_attr = match vfs_getattr_rel(eng1, cs2, dh.rel_path, dh.fileid)
+          Ok(a) => a
+          Err(_) => synth_dir_attr(dh.fileid, eng.owner_uid, eng.owner_gid)
+        VfsResult { status: nfs_ok(), val: Some(dir_attr), engine: eng1 }
+
+fn vfs_rmdir(eng: VfsEngine, dir_fh: Bytes, name: String) -> VfsResult<VfsAttr>
+  if not is_valid_name(name)
+    return VfsResult { status: nfs_err_perm(), val: None, engine: eng }
+  match vfs_resolve_handle(eng, dir_fh)
+    None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+    Some(dh) => match eng.checkouts.get(dh.checkout)
+      None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+      Some(cs) =>
+        let target_rel = rel_join(dh.rel_path, name)
+        match vfs_resolve_read(eng, cs, target_rel)
+          Err(st) => return VfsResult { status: st, val: None, engine: eng }
+          Ok(_) => ()
+        let kids = vfs_list_dir_names(eng, cs, target_rel)
+        if kids.len() > 0
+          return VfsResult { status: nfs_err_notempty(), val: None, engine: eng }
+        let up = vfs_upper_path(eng, cs.name, target_rel)
+        if lstat_exists(up)
+          let _ = fs::remove_all(up)
+        let in_base = cs.base_tree.dirs.contains(target_rel) or vfs_is_ignored_path(cs, target_rel)
+        let eng1 = if in_base { vfs_mark_whiteout(eng, cs, target_rel) } else { eng }
+        let cs2 = match eng1.checkouts.get(cs.name)
+          Some(c) => c
+          None => cs
+        let dir_attr = match vfs_getattr_rel(eng1, cs2, dh.rel_path, dh.fileid)
+          Ok(a) => a
+          Err(_) => synth_dir_attr(dh.fileid, eng.owner_uid, eng.owner_gid)
+        VfsResult { status: nfs_ok(), val: Some(dir_attr), engine: eng1 }
+
+fn vfs_materialize_dir_recursive(
+  eng: VfsEngine,
+  co: String,
+  src_rel: String,
+  dst_rel: String,
+  depth: Int,
+) -> Result<VfsEngine, Int>
+  if depth > 64 { return Err(nfs_err_io()) }
+  let cs = match eng.checkouts.get(co)
+    Some(c) => c
+    None => return Err(nfs_err_stale())
+  let dst_abs = vfs_upper_path(eng, co, dst_rel)
+  match fs::mkdir_all(dst_abs)
+    Ok(_) => ()
+    Err(_) => return Err(nfs_err_io())
+  var cur_eng = vfs_clear_whiteout(eng, cs, dst_rel)
+  let kids = vfs_list_dir_names(cur_eng, cs, src_rel)
+  var err_code = 0
+  kids.each |n|
+    if err_code == 0
+      let child_src = rel_join(src_rel, n)
+      let child_dst = rel_join(dst_rel, n)
+      let cur_cs = match cur_eng.checkouts.get(co)
+        Some(c) => c
+        None => cs
+      let is_d = match vfs_resolve_read(cur_eng, cur_cs, child_src)
+        Ok(SynthDir) => true
+        Ok(OnDisk(p)) => match fs::lstat(p)
+          Ok(st) => st.kind == "dir"
+          Err(_) => false
+        _ => false
+      if is_d
+        match vfs_materialize_dir_recursive(cur_eng, co, child_src, child_dst, depth + 1)
+          Ok(e2) => { cur_eng = e2 }
+          Err(st) => { err_code = st }
+      else
+        match vfs_ensure_upper(cur_eng, cur_cs, child_src)
+          Err(st) => { err_code = st }
+          Ok(cow) =>
+            cur_eng = cow.engine
+            let dst_f = vfs_upper_path(cur_eng, co, child_dst)
+            let _ = vfs_ensure_parent_dir(dst_f)
+            let _ = fs::remove(dst_f)
+            match fs::rename(cow.path, dst_f)
+              Ok(_) =>
+                let cs_now = match cur_eng.checkouts.get(co)
+                  Some(c) => c
+                  None => cur_cs
+                cur_eng = vfs_clear_whiteout(cur_eng, cs_now, child_dst)
+                if cs_now.base_tree.files.contains(child_src) or vfs_is_ignored_path(cs_now, child_src)
+                  let cs_now2 = match cur_eng.checkouts.get(co)
+                    Some(c) => c
+                    None => cs_now
+                  cur_eng = vfs_mark_whiteout(cur_eng, cs_now2, child_src)
+              Err(_) => { err_code = nfs_err_io() }
+  if err_code != 0 { return Err(err_code) }
+  let src_up = vfs_upper_path(cur_eng, co, src_rel)
+  if lstat_exists(src_up)
+    let _ = fs::remove_all(src_up)
+  let cs_end = match cur_eng.checkouts.get(co)
+    Some(c) => c
+    None => cs
+  if cs_end.base_tree.dirs.contains(src_rel) or vfs_is_ignored_path(cs_end, src_rel)
+    cur_eng = vfs_mark_whiteout(cur_eng, cs_end, src_rel)
+  Ok(cur_eng)
+
+fn vfs_rename(
+  eng: VfsEngine,
+  from_fh: Bytes,
+  from_name: String,
+  to_fh: Bytes,
+  to_name: String,
+) -> VfsResult<Unit>
+  if not is_valid_name(from_name) or not is_valid_name(to_name)
+    return VfsResult { status: nfs_err_perm(), val: None, engine: eng }
+  let fh1 = match vfs_resolve_handle(eng, from_fh)
+    Some(h) => h
+    None => return VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+  let fh2 = match vfs_resolve_handle(eng, to_fh)
+    Some(h) => h
+    None => return VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+  if fh1.checkout != fh2.checkout
+    return VfsResult { status: nfs_err_inval(), val: None, engine: eng }
+  let cs = match eng.checkouts.get(fh1.checkout)
+    Some(c) => c
+    None => return VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+  let src_rel = rel_join(fh1.rel_path, from_name)
+  let dst_rel = rel_join(fh2.rel_path, to_name)
+  if src_rel == dst_rel
+    return VfsResult { status: nfs_ok(), val: Some(()), engine: eng }
+
+  // Side-store rename (e.g., ._tmp -> ._foo)
+  if is_side_path(src_rel) and is_side_path(dst_rel)
+    let sp1 = vfs_side_path(eng, cs.name, src_rel)
+    let sp2 = vfs_side_path(eng, cs.name, dst_rel)
+    if not lstat_exists(sp1)
+      return VfsResult { status: nfs_err_noent(), val: None, engine: eng }
+    let _ = vfs_ensure_parent_dir(sp2)
+    match fs::rename(sp1, sp2)
+      Ok(_) => return VfsResult { status: nfs_ok(), val: Some(()), engine: eng }
+      Err(_) => return VfsResult { status: nfs_err_io(), val: None, engine: eng }
+
+  let src_loc = match vfs_resolve_read(eng, cs, src_rel)
+    Ok(l) => l
+    Err(st) => return VfsResult { status: st, val: None, engine: eng }
+  let src_is_dir = match src_loc
+    SynthDir => true
+    BaseSymlink(_) => false
+    OnDisk(p) => match fs::lstat(p)
+      Ok(st) => st.kind == "dir"
+      Err(_) => false
+
+  if src_is_dir
+    match vfs_materialize_dir_recursive(eng, cs.name, src_rel, dst_rel, 0)
+      Ok(eng2) => VfsResult { status: nfs_ok(), val: Some(()), engine: eng2 }
+      Err(st) => VfsResult { status: st, val: None, engine: eng }
+  else
+    let cow = match vfs_ensure_upper(eng, cs, src_rel)
+      Ok(c) => c
+      Err(st) => return VfsResult { status: st, val: None, engine: eng }
+    let dst_abs = if is_side_path(dst_rel)
+      vfs_side_path(cow.engine, cs.name, dst_rel)
+    else
+      vfs_upper_path(cow.engine, cs.name, dst_rel)
+    match vfs_ensure_parent_dir(dst_abs)
+      Ok(_) => ()
+      Err(st) => return VfsResult { status: st, val: None, engine: cow.engine }
+    if lstat_exists(dst_abs)
+      let _ = fs::remove(dst_abs)
+    match fs::rename(cow.path, dst_abs)
+      Ok(_) =>
+        var eng2 = cow.engine
+        let cs2 = match eng2.checkouts.get(cs.name)
+          Some(c) => c
+          None => cs
+        if not is_side_path(dst_rel)
+          eng2 = vfs_clear_whiteout(eng2, cs2, dst_rel)
+        let cs3 = match eng2.checkouts.get(cs.name)
+          Some(c) => c
+          None => cs2
+        if not is_side_path(src_rel) and (cs3.base_tree.files.contains(src_rel) or vfs_is_ignored_path(cs3, src_rel))
+          eng2 = vfs_mark_whiteout(eng2, cs3, src_rel)
+        VfsResult { status: nfs_ok(), val: Some(()), engine: eng2 }
+      Err(_) => VfsResult { status: nfs_err_io(), val: None, engine: cow.engine }
+
+fn vfs_readdir(eng: VfsEngine, dir_fh: Bytes, cookie: Int, max_entries: Int, plus: Bool) -> VfsResult<VfsDirOut>
+  match vfs_resolve_handle(eng, dir_fh)
+    None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+    Some(dh) => match eng.checkouts.get(dh.checkout)
+      None => VfsResult { status: nfs_err_stale(), val: None, engine: eng }
+      Some(cs) =>
+        let dir_attr = match vfs_getattr_rel(eng, cs, dh.rel_path, dh.fileid)
+          Ok(a) => a
+          Err(st) => return VfsResult { status: st, val: None, engine: eng }
+        if dir_attr.ftype != nf3_dir()
+          return VfsResult { status: nfs_err_notdir(), val: None, engine: eng }
+        let names = vfs_list_dir_names(eng, cs, dh.rel_path)
+        // Virtual order: cookie 1 = ".", cookie 2 = "..", cookie 3+i = names[i]
+        let total = 2 + names.len()
+        let start = if cookie < 0 { 0 } else { cookie }
+        var cur_eng = eng
+        var new_handles: List<HandleRec> = []
+        var out: List<VfsDirEntry> = []
+        var idx = start
+        let limit = if max_entries <= 0 { 64 } else { max_entries }
+        limit.times
+          if idx < total
+            if idx == 0
+              out = out.push(VfsDirEntry {
+                name: ".",
+                fileid: dh.fileid,
+                handle: dir_fh,
+                attr: if plus { Some(dir_attr) } else { None },
+              })
+            else if idx == 1
+              let p_rel = rel_parent(dh.rel_path)
+              match vfs_mint_handle_mem(cur_eng, cs.name, p_rel)
+                Ok(hr) =>
+                  cur_eng = hr.engine
+                  match hr.val
+                    Some(ph) =>
+                      if hr.status == 1 { new_handles = new_handles.push(ph) }
+                      let pa = if plus
+                        match vfs_getattr_rel(cur_eng, cs, p_rel, ph.fileid)
+                          Ok(a) => Some(a)
+                          Err(_) => None
+                      else
+                        None
+                      out = out.push(VfsDirEntry {
+                        name: "..",
+                        fileid: ph.fileid,
+                        handle: vfs_handle_bytes(ph),
+                        attr: pa,
+                      })
+                    None => ()
+                Err(_) => ()
+            else
+              let n = List::at(names, idx - 2)
+              let child_rel = rel_join(dh.rel_path, n)
+              match vfs_mint_handle_mem(cur_eng, cs.name, child_rel)
+                Ok(hr) =>
+                  cur_eng = hr.engine
+                  match hr.val
+                    Some(ch) =>
+                      if hr.status == 1 { new_handles = new_handles.push(ch) }
+                      let ca = if plus
+                        match vfs_getattr_rel(cur_eng, cs, child_rel, ch.fileid)
+                          Ok(a) => Some(a)
+                          Err(_) => None
+                      else
+                        None
+                      out = out.push(VfsDirEntry {
+                        name: n,
+                        fileid: ch.fileid,
+                        handle: vfs_handle_bytes(ch),
+                        attr: ca,
+                      })
+                    None => ()
+                Err(_) => ()
+            idx = idx + 1
+        if new_handles.len() > 0
+          let _ = store_insert_handles_batch(cur_eng.db, new_handles)
+        let eof = idx >= total
+        VfsResult {
+          status: nfs_ok(),
+          val: Some(VfsDirOut { entries: out, eof: eof, dir_attr: dir_attr }),
+          engine: cur_eng,
+        }
+
+// Reload checkout after a successful commit land
+fn vfs_advance_checkout(eng: VfsEngine, co: String, new_oid: String, committed_paths: List<String>) -> Result<VfsEngine, String>
+  let upper_root = graft_upper_dir(eng.repo.git_dir, co)
+  // Remove committed tracked files from upper (leaving ignored build artifacts untouched!)
+  committed_paths.each |rel|
+    let p = upper_root + "/" + rel
+    if lstat_exists(p)
+      let _ = fs::remove(p)
+  store_update_base_oid(eng.db, co, new_oid)?
+  store_clear_whiteouts(eng.db, co)?
+  store_clear_pins(eng.db, co)?
+  let rec = match store_get_checkout(eng.db, co)?
+    Some(r) => r
+    None => return Err("checkout {co} not found")
+  let snap = git_status_snapshot(eng.repo.root)?
+  let cs = vfs_load_checkout_state(eng.repo, eng.db, rec, snap)?
+  Ok(VfsEngine { ..eng, checkouts: eng.checkouts.insert(co, cs) })
+
+// Perform atomic serialized commit + land for a checkout
+fn vfs_commit_checkout(eng: VfsEngine, co: String, msg: String) -> Result<VfsResult<LandOutcome>, String>
+  let cs = match eng.checkouts.get(co)
+    Some(c) => c
+    None => return Err("unknown checkout: {co}")
+  // Acquire per-repo cross-process lock
+  let lock_file = fs::open_rw(graft_lock_path(eng.repo.git_dir), true, false, 0o600)?
+  let _ = fs::flock(lock_file, true, false)?
+  let ws = store_list_whiteouts(eng.db, co)?
+  let delta_res = git_collect_delta(eng.repo.root, eng.repo.git_dir, co, cs.base_tree, ws)
+  let delta = match delta_res
+    Ok(d) => d
+    Err(e) =>
+      let _ = fs::close(lock_file)
+      return Err(e)
+  if delta.all_paths.len() == 0
+    let _ = fs::close(lock_file)
+    return Ok(VfsResult { status: 0, val: Some(LandNothing), engine: eng })
+
+  // Pin every touched path in all OTHER active checkouts BEFORE touching main workdir!
+  var eng1 = eng
+  delta.all_paths.each |p|
+    eng1 = vfs_pin_path_all(eng1, p, co)
+
+  let land_res = git_land_commit(eng1.repo.root, eng1.repo.git_dir, co, cs.base_oid, delta, msg)
+  let _ = fs::close(lock_file)
+  match land_res
+    Err(e) => Err(e)
+    Ok(outcome) => match outcome
+      Landed(new_oid) =>
+        let eng2 = vfs_advance_checkout(eng1, co, new_oid, delta.all_paths)?
+        Ok(VfsResult { status: 0, val: Some(Landed(new_oid)), engine: eng2 })
+      other =>
+        Ok(VfsResult { status: 0, val: Some(other), engine: eng1 })
